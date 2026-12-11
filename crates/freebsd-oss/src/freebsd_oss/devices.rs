@@ -92,10 +92,9 @@ fn kernel_dsp_info(nvl: &NvList, devnode: &str, play: bool) -> Option<SndstatDsp
 
         let (mut exclusive, mut vchan_rate, mut bitperfect) = (None, 0, false);
         if let Some(p) = dev.nvlist(c"provider_info") {
-            // pvchan/rvchan is a NUMBER of LIVE vchans on 14.x (an idle device
-            // reads 0 with vchans enabled!) and a BOOL enabled flag on 15.0+
-            // (sndstat.c 0c0bb4c1401c). Only the bool and a positive count are
-            // unambiguous; a zero count means "can't tell, probe".
+            // FreeBSD 14.5 and later report whether vchans are enabled.
+            // Older numeric entries count live vchans and can be zero even
+            // when enabled, so only a positive count is conclusive.
             let key = if play { c"pvchan" } else { c"rvchan" };
             exclusive = match (p.boolean(key), p.number(key)) {
                 (Some(enabled), _) => Some(!enabled),
@@ -334,6 +333,13 @@ pub(super) fn probe_named_caps(path: &str, play: bool, snapshot: &NvList) -> Opt
     probe_pcm_caps(&format!("/dev/{name}"), play, Some(native))
 }
 
+fn probed_limit(grant: Option<c_int>, fallback: Option<u32>) -> Option<u32> {
+    grant
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|&value| value > 0)
+        .or_else(|| fallback.filter(|&value| value > 0))
+}
+
 fn probe_pcm_caps(path: &str, play: bool, native: Option<SndstatDspInfo>) -> Option<StreamCaps> {
     // An exclusive channel (bitperfect or vchans off) negotiates the native
     // values verbatim. Build its limits from sndstat and obtain any discrete
@@ -357,64 +363,35 @@ fn probe_pcm_caps(path: &str, play: bool, native: Option<SndstatDspInfo>) -> Opt
     };
     let raw_fd = fd.raw();
 
-    let formats = supported_formats(raw_fd);
-
-    // ENGINEINFO with dev == -1 resolves the channel bound to THIS fd, so the
-    // limits are per-direction (AUDIOINFO blends play and rec across the
-    // device). Note: kernels before the 15.x sound rewrite report a vchan's
-    // fixed rate here instead of the feeder range; harmless, since these
-    // values are only consulted when the empirical probe fails.
-    let (ai_min_ch, ai_max_ch, ai_min_rate, ai_max_rate, ai_caps) =
-        engine_info(raw_fd).map_or((0, 0, 0, 0, 0), |ai| {
-            (
-                ai.min_channels,
-                ai.max_channels,
-                ai.min_rate,
-                ai.max_rate,
-                ai.caps,
-            )
-        });
-    // a failed or degenerate probe defers to the audioinfo limits
-    let pick = |probed: Option<c_int>, ai_val: c_int| probed.filter(|&v| v >= 1).unwrap_or(ai_val);
-
-    // On a vchan the feeder converts and SETCHANNELS clamps at SND_CHN_MAX, so
-    // advertising the engine's wider native count would only fail at configure
-    // time. On a DIRECT channel (bitperfect / vchans off) the grant snaps to a
-    // native format and wider counts are genuinely negotiable, so the engine
-    // width extends the probe there (e.g. 10-channel USB mixers).
-    let direct = ai_caps != 0 && ai_caps & PCM_CAP_VIRTUAL == 0;
-    let min_channels = pick(probe_min_channels(raw_fd), ai_min_ch);
-    let max_channels = {
-        let probed = pick(probe_max_channels(raw_fd), ai_max_ch);
-        if direct {
-            probed.max(ai_max_ch)
-        } else {
-            probed
-        }
-    };
-    let min_rate = pick(probe_rate(raw_fd, 8000), ai_min_rate);
-    let max_rate = pick(probe_rate(raw_fd, 192000), ai_max_rate);
-
-    let formats = formats?;
-    if min_channels < 1 || max_channels < min_channels || min_rate < 1 || max_rate < min_rate {
+    // All grants come from this direction's open. ENGINEINFO(-1) can
+    // describe another open on the same cdev, including the other direction.
+    let nv = native.as_ref();
+    let formats = supported_formats(raw_fd)
+        .map(|mask| mask as u32)
+        .filter(|&mask| mask != 0)
+        .or_else(|| nv.map(|info| info.formats).filter(|&mask| mask != 0))?;
+    let min_channels = probed_limit(probe_min_channels(raw_fd), nv.map(|info| info.min_chn))?;
+    let max_channels = probed_limit(probe_max_channels(raw_fd), nv.map(|info| info.max_chn))?;
+    let min_rate = probed_limit(probe_rate(raw_fd, 8_000), nv.map(|info| info.min_rate))?;
+    let max_rate = probed_limit(probe_rate(raw_fd, 192_000), nv.map(|info| info.max_rate))?;
+    if max_channels < min_channels || max_rate < min_rate {
         return None;
     }
 
     // On a vchan the parent hardware mixes at its vchanrate (from the sndstat
     // nvlist); preferring it avoids a second in-kernel resample on non-48k
     // parents. Zero/absent (direct channel) just means no preference.
-    let preferred_rate = native
-        .as_ref()
+    let preferred_rate = nv
         .map(|nv| nv.vchan_rate)
-        .filter(|r| *r != 0 && (min_rate as u32..=max_rate as u32).contains(r));
+        .filter(|r| *r != 0 && (min_rate..=max_rate).contains(r));
 
     Some(StreamCaps {
         configurations: vec![StreamConfiguration {
-            formats: super::backend::formats_from_native_mask(formats as u32, false),
-            channels: super::backend::channel_layouts(min_channels as u32, max_channels as u32),
+            formats: super::backend::formats_from_native_mask(formats, false),
+            channels: super::backend::channel_layouts(min_channels, max_channels),
             rates: RateSet::Range {
-                min: min_rate as u32,
-                max: max_rate as u32,
+                min: min_rate,
+                max: max_rate,
             },
             preferred_rate,
             rate_tolerance: feeder_rate_round(),
@@ -982,6 +959,16 @@ mod tests {
                 .as_deref(),
             Some("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
         );
+    }
+
+    #[test]
+    fn a_successful_probe_is_never_widened_by_native_limits() {
+        assert_eq!(super::probed_limit(Some(8), Some(16)), Some(8));
+        for missing in [None, Some(0), Some(-1)] {
+            assert_eq!(super::probed_limit(missing, Some(16)), Some(16));
+            assert_eq!(super::probed_limit(missing, Some(0)), None);
+            assert_eq!(super::probed_limit(missing, None), None);
+        }
     }
 
     #[test]
