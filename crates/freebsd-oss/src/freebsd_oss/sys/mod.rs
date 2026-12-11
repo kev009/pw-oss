@@ -1,6 +1,7 @@
 use libc::sysctlbyname;
 use nix::errno::Errno;
 use std::ffi::{CStr, CString, c_int, c_short, c_ulong, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 mod devd;
 mod nv;
@@ -8,50 +9,44 @@ mod nv;
 pub(crate) use devd::DevdSocket;
 pub(crate) use nv::{NvList, NvRef};
 
-/// An owned libc descriptor closed with `libc::close`.
-pub(crate) struct LibcFd(c_int);
+// FreeBSD has provided kqueue1 since 14.0. The libc crate currently only
+// declares it for NetBSD.
+unsafe extern "C" {
+    fn kqueue1(flags: c_int) -> c_int;
+}
+
+pub(crate) struct LibcFd(OwnedFd);
 
 impl LibcFd {
     pub(crate) fn open(path: &CStr, flags: c_int) -> Option<Self> {
-        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) };
-        (fd != -1).then(|| Self(fd))
+        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0) };
+        (fd != -1).then(|| unsafe { Self::from_raw(fd) })
     }
 
     /// Take ownership of an existing descriptor.
     ///
     /// # Safety
     /// `fd` must be open and exclusively transferred to the returned owner.
-    #[cfg(test)]
-    pub(crate) unsafe fn from_raw(fd: c_int) -> Self {
+    pub(crate) unsafe fn from_raw(fd: RawFd) -> Self {
         assert!(fd >= 0);
-        Self(fd)
+        Self(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    pub(crate) fn raw(&self) -> c_int {
-        self.0
+    pub(crate) fn raw(&self) -> RawFd {
+        self.0.as_raw_fd()
     }
 
     pub(crate) fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        let count = unsafe { libc::read(self.0, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if count < 0 {
-            Err(Errno::last())
-        } else {
-            Ok(count as usize)
-        }
+        nix::unistd::read(&self.0, buffer)
     }
 
     pub(crate) fn write(&self, buffer: &[u8]) -> Result<usize, Errno> {
-        let count = unsafe { libc::write(self.0, buffer.as_ptr().cast(), buffer.len()) };
-        if count < 0 {
-            Err(Errno::last())
-        } else {
-            Ok(count as usize)
-        }
+        nix::unistd::write(&self.0, buffer)
     }
 
     pub(crate) fn poll(&self, events: c_short, timeout_ms: c_int) -> Result<c_short, Errno> {
         let mut pollfd = libc::pollfd {
-            fd: self.0,
+            fd: self.raw(),
             events,
             revents: 0,
         };
@@ -63,28 +58,8 @@ impl LibcFd {
     }
 
     pub(crate) fn kqueue() -> Result<Self, Errno> {
-        let fd = unsafe { libc::kqueue() };
-        if fd < 0 {
-            return Err(Errno::last());
-        }
-        // kqueue() predates kqueuex(KQUEUE_CLOEXEC); setting the descriptor
-        // flag works on every supported FreeBSD release.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            let error = Errno::last();
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(error);
-        }
-        Ok(Self(fd))
-    }
-}
-
-impl Drop for LibcFd {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
-        }
+        let fd = Errno::result(unsafe { kqueue1(libc::O_CLOEXEC) })?;
+        Ok(unsafe { Self::from_raw(fd) })
     }
 }
 

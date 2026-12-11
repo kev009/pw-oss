@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 pub(crate) unsafe fn for_each_dict_item(dict: &spa_dict, mut apply: impl FnMut(&str, &str)) {
     if dict.n_items == 0 || dict.items.is_null() {
@@ -29,21 +30,13 @@ pub(crate) unsafe fn dump_spa_dict(dict: &spa_dict) {
     }
 }
 
-// The inner enum is module-private on purpose: a crate-visible Ptr variant
-// would let safe code smuggle an arbitrary (dangling, non-NUL-terminated)
-// pointer into a dict item. Construction goes through the From impls only,
-// each of which guarantees a valid NUL-terminated pointee.
-pub(crate) struct DictionaryString(DictStr);
-
-enum DictStr {
-    CString(CString),
-    Ptr(*const c_char),
-}
+#[derive(Clone)]
+pub(crate) struct DictionaryString(Cow<'static, CStr>);
 
 impl From<&str> for DictionaryString {
     fn from(str: &str) -> Self {
         // host/sysctl strings; a stray interior NUL must not abort the daemon
-        DictionaryString(DictStr::CString(
+        Self(Cow::Owned(
             CString::new(str.replace('\0', " ")).expect("NULs replaced"),
         ))
     }
@@ -51,17 +44,13 @@ impl From<&str> for DictionaryString {
 
 impl From<String> for DictionaryString {
     fn from(str: String) -> Self {
-        DictionaryString(DictStr::CString(
-            CString::new(str.replace('\0', " ")).expect("NULs replaced"),
-        ))
+        str.as_str().into()
     }
 }
 
 impl From<&'static CStr> for DictionaryString {
     fn from(c: &'static CStr) -> Self {
-        // NUL-terminated and 'static by construction, so the raw pointer
-        // stays valid for the dictionary's lifetime
-        DictionaryString(DictStr::Ptr(c.as_ptr()))
+        Self(Cow::Borrowed(c))
     }
 }
 
@@ -76,7 +65,7 @@ const MAX_ITEMS: u32 = 1024;
 pub(crate) struct Dictionary {
     dict: spa_dict,
     items: Vec<spa_dict_item>,
-    strings: Vec<CString>,
+    strings: Vec<(DictionaryString, DictionaryString)>,
 }
 
 impl Dictionary {
@@ -111,50 +100,23 @@ impl Dictionary {
     ) {
         assert!(self.items.len() < MAX_ITEMS as usize);
 
-        let (key, value): (DictionaryString, DictionaryString) = (key.into(), value.into());
-        match (key.0, value.0) {
-            (DictStr::CString(key), DictStr::CString(value)) => {
-                self.items.push(spa_dict_item {
-                    key: key.as_ptr(),
-                    value: value.as_ptr(),
-                });
-                self.strings.push(key);
-                self.strings.push(value);
-            }
-            (DictStr::CString(key), DictStr::Ptr(value)) => {
-                self.items.push(spa_dict_item {
-                    key: key.as_ptr(),
-                    value,
-                });
-                self.strings.push(key);
-            }
-            (DictStr::Ptr(key), DictStr::CString(value)) => {
-                self.items.push(spa_dict_item {
-                    key,
-                    value: value.as_ptr(),
-                });
-                self.strings.push(value);
-            }
-            (DictStr::Ptr(key), DictStr::Ptr(value)) => {
-                self.items.push(spa_dict_item { key, value });
-            }
-        };
+        let (key, value) = (key.into(), value.into());
+        self.items.push(spa_dict_item {
+            key: key.0.as_ptr(),
+            value: value.0.as_ptr(),
+        });
+        self.strings.push((key, value));
 
         self.dict.n_items = self.items.len() as u32;
         self.fix_pointers();
     }
 
-    // An owned copy with freshly woven pointers. Event payload snapshots use
-    // this instead of copying spa_dict_item verbatim: those raw pointers refer
-    // into the source dictionary's CString storage.
+    // Clone the strings before building the callback's C view. Static strings
+    // can be shared, and each owned string has independent storage.
     fn snapshot(&self) -> Self {
         let mut result = Self::new();
-        for item in &self.items {
-            // SAFETY: Dictionary construction guarantees both pointers are
-            // live NUL-terminated strings for the dictionary's lifetime.
-            let key = unsafe { CStr::from_ptr(item.key) }.to_string_lossy();
-            let value = unsafe { CStr::from_ptr(item.value) }.to_string_lossy();
-            result.add_item(key.as_ref(), value.as_ref());
+        for (key, value) in &self.strings {
+            result.add_item(key.clone(), value.clone());
         }
         result
     }
@@ -473,6 +435,21 @@ impl PortInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictionary_snapshot_preserves_c_string_bytes() {
+        let snapshot = {
+            let mut dict = Dictionary::new();
+            dict.add_item("device\0name".to_owned(), c"USB \xff");
+            dict.snapshot()
+        };
+
+        let dict = unsafe { &*snapshot.raw() };
+        assert_eq!(dict.n_items, 1);
+        let item = unsafe { &*dict.items };
+        assert_eq!(unsafe { CStr::from_ptr(item.key) }, c"device name");
+        assert_eq!(unsafe { CStr::from_ptr(item.value) }, c"USB \xff");
+    }
 
     // Info payloads contain raw self-pointers. A callback snapshot must
     // point into its own stable allocation after returning from snapshot(),

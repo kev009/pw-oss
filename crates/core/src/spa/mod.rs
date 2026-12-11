@@ -1,5 +1,5 @@
 use libspa::sys::*;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 
 mod hooks;
 mod info;

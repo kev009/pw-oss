@@ -1481,18 +1481,15 @@ impl DspWriter {
     }
 }
 
-// Pipe-backed constructors for the alignment and recovery tests: a pipe
-// write end is byte-granular under O_NONBLOCK exactly like chn_write, with
-// byte-exact buffer accounting, so short writes can be forced
-// deterministically. The device starts in setup, like a freshly configured
-// channel; the first write/read transitions it to running.
+// Adopt a test descriptor in Setup, like a freshly configured PCM channel.
+// The first write transitions it to Running.
 #[cfg(test)]
 impl DspWriter {
     pub(crate) fn test_on_fd(fd: c_int, stride: u32) -> Self {
         Self {
             path: "test-fd".to_string(),
             delivery_quantum: DeliveryQuantum::unavailable(),
-            // The test constructor takes ownership of this pipe endpoint.
+            // The test constructor takes ownership of the descriptor.
             fd: Some(unsafe { LibcFd::from_raw(fd) }),
             state: DspState::Setup,
             needs_trigger: false,
@@ -1550,6 +1547,9 @@ mod wake_policy_tests {
 
 #[cfg(test)]
 mod playback_tests {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::unix::net::UnixStream;
+
     use crate::backend::{
         StreamConfig,
         test_transport::{drain, fill_pipe, free_space, pattern, pipe_pair},
@@ -1846,18 +1846,29 @@ mod playback_tests {
         unsafe { libc::close(r) };
     }
 
+    // FreeBSD can grow a full pipe between the first write and the frame-tail
+    // retry. A local stream socket keeps its buffer capacity across writes.
+    fn writer_with_mid_frame_space() -> (UnixStream, super::DspWriter, usize) {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let capacity = fill_pipe(writer.as_raw_fd());
+        assert!(capacity >= 4096);
+        free_space(reader.as_raw_fd(), 2046);
+        (
+            reader,
+            super::DspWriter::test_on_fd(writer.into_raw_fd(), 8),
+            capacity,
+        )
+    }
+
     // A short write that splits a frame must not shift the device byte stream:
     // every later sample would otherwise be stitched from two neighbors
     // (white noise with the audio faintly underneath).
     #[test]
     fn short_write_keeps_stream_frame_aligned() {
-        let (r, w) = pipe_pair(true, true);
-        let mut dsp = super::DspWriter::test_on_fd(w, 8);
-
-        // fill the pipe to capacity, then free a mid-frame hole: the next write
-        // is forced short at an unaligned count, like a full OSS ring
-        let total_fill = fill_pipe(w);
-        free_space(r, 2046);
+        let (reader, mut dsp, total_fill) = writer_with_mid_frame_space();
+        let r = reader.as_raw_fd();
 
         // 2046 = 255 frames + 6 bytes: the kernel takes all of it, the 2-byte
         // frame tail can't fit, and the split is recorded rather than dropped
@@ -1884,16 +1895,13 @@ mod playback_tests {
         assert_eq!(ret.bytes, 4096);
         assert_eq!(dsp.frame_off, 0);
         assert_eq!(drain(r), b);
-        unsafe { libc::close(r) };
     }
 
     #[test]
     fn ending_a_buffer_sequence_does_not_stitch_it_to_the_next_one() {
-        let (r, w) = pipe_pair(true, true);
-        let mut dsp = super::DspWriter::test_on_fd(w, 8);
+        let (reader, mut dsp, total_fill) = writer_with_mid_frame_space();
+        let r = reader.as_raw_fd();
 
-        let total_fill = fill_pipe(w);
-        free_space(r, 2046);
         let old = pattern(4096, 1);
         assert_eq!(dsp.write(&old).bytes, 2046);
         assert_eq!(dsp.frame_off, 6);
@@ -1909,7 +1917,6 @@ mod playback_tests {
         let queued = drain(r);
         assert_eq!(&queued[..2], &[0, 0]);
         assert_eq!(&queued[2..], new);
-        unsafe { libc::close(r) };
     }
 }
 
