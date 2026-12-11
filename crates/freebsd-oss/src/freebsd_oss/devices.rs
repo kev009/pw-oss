@@ -31,7 +31,7 @@ pub(crate) struct SndstatDspInfo {
 }
 
 // one packed snapshot of every sound device from sndstat(4)
-fn sndstat_snapshot() -> Option<NvList> {
+pub(super) fn sndstat_snapshot() -> Option<NvList> {
     let fd = LibcFd::open(c"/dev/sndstat", libc::O_RDONLY)?;
     NvList::unpack(&sndstat_snapshot_bytes(fd.raw())?)
 }
