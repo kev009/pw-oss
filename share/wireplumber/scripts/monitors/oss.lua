@@ -9,9 +9,8 @@ function createNode(parent, id, obj_type, factory, properties)
   -- monitors/alsa.lua does this, so...
   properties["node.pause-on-idle"] = false
   if properties["api.freebsd-oss.dsp-path"]:match("^/dev/dsp%.") then
-    -- Prefer physical devices by default, and use timer wakeups for CUSE.
+    -- Prefer physical devices by default.
     properties["priority.session"] = -1
-    properties["api.freebsd-oss.force-timer"] = true
   end
   -- apply properties from monitor.oss.rules in the JSON .conf files
   -- (e.g. matching node.name to set oss.delay per device)

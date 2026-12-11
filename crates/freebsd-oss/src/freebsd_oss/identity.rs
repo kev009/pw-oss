@@ -70,7 +70,7 @@ pub(crate) const fn hotplug_diagnostic(kind: HotplugDiagnostic) -> &'static str 
 
 pub(crate) const fn wake_diagnostic(kind: WakeDiagnostic) -> &'static str {
     match kind {
-        WakeDiagnostic::Selected => "using enriched OSS kqueue device wakeups",
+        WakeDiagnostic::Selected => "using the OSS kqueue wake driver",
         WakeDiagnostic::Create => "can't create the OSS kqueue wake source",
         WakeDiagnostic::Read => "reading the OSS kqueue event",
         WakeDiagnostic::Remove => "removing the OSS kqueue device",
@@ -516,10 +516,7 @@ mod tests {
         }
 
         let wake = [
-            (
-                WakeDiagnostic::Selected,
-                "using enriched OSS kqueue device wakeups",
-            ),
+            (WakeDiagnostic::Selected, "using the OSS kqueue wake driver"),
             (
                 WakeDiagnostic::Create,
                 "can't create the OSS kqueue wake source",

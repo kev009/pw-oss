@@ -82,12 +82,36 @@ fn playback_wake_threshold(buffer: WakeBufferState) -> u32 {
         .max(1)
 }
 
+// Classify the opened cdev once, before the stream is handed to the data
+// loop. A static path (including /dev/dsp) can resolve to a different
+// provider on its next open. CUSE readiness has no queue or xrun payload.
+fn device_wake_threshold(fd: &LibcFd, path: &str, playback: bool, log: &Log) -> Option<Cell<u32>> {
+    if !super::enriched_sound_kqueue_available() {
+        return None;
+    }
+    let name = fd.device_name();
+    if name
+        .as_deref()
+        .is_some_and(|name| super::devices::sndstat_dsp_info(name, playback).is_some())
+    {
+        return Some(Cell::new(0));
+    }
+    crate::debug!(
+        log,
+        "{path} using timer wakeups for {} (opened device {}, kernel PCM registration unconfirmed)",
+        if playback { "playback" } else { "capture" },
+        name.as_deref().unwrap_or("<unknown>"),
+    );
+    None
+}
+
 fn install_wake_threshold(
     fd: c_int,
-    current: &Cell<u32>,
+    current: Option<&Cell<u32>>,
     desired: u32,
     quantum: u32,
 ) -> Result<(), WakeError> {
+    let current = current.ok_or_else(|| WakeError::new(Errno::ENOTSUP))?;
     if !wake_threshold_changed(current.get(), desired, quantum) {
         return Ok(());
     }
@@ -107,7 +131,7 @@ pub(crate) struct Dsp {
     hw_caps: u32,        // best-effort per-open SNDCTL_DSP_GETCAPS snapshot
     stride: u32,         // negotiated frame bytes; reads must consume whole frames
     skip: u32,           // tail bytes of a torn frame to discard before the next read
-    wake_threshold: Cell<u32>,
+    wake_threshold: Option<Cell<u32>>,
     buffer: CaptureBufferState,
 }
 
@@ -122,7 +146,7 @@ impl Dsp {
             hw_caps: 0,
             stride: 1,
             skip: 0,
-            wake_threshold: Cell::new(0),
+            wake_threshold: None,
             buffer: CaptureBufferState::default(),
         }
     }
@@ -169,6 +193,10 @@ impl Dsp {
         self.descriptor().raw()
     }
 
+    pub(super) fn supports_device_wake(&self) -> bool {
+        self.wake_threshold.is_some()
+    }
+
     pub(crate) fn register_wake(
         &self,
         driver: &mut OssWakeDriver,
@@ -182,14 +210,14 @@ impl Dsp {
         let threshold = capture_wake_threshold(buffer);
         install_wake_threshold(
             fd.raw(),
-            &self.wake_threshold,
+            self.wake_threshold.as_ref(),
             threshold,
             buffer.quantum_bytes,
         )?;
         driver.register_stream(fd.raw(), false, stream, buffer.frame_stride)
     }
 
-    pub(crate) fn open(&mut self) -> Result<(), Errno> {
+    pub(crate) fn open(&mut self, log: &Log) -> Result<(), Errno> {
         assert_eq!(self.state, DspState::Closed);
 
         // O_RDONLY, not O_RDWR: on devices with asymmetric play/rec channel
@@ -203,6 +231,7 @@ impl Dsp {
         let fd =
             LibcFd::open(&self.path, libc::O_RDONLY | libc::O_NONBLOCK).ok_or_else(Errno::last)?;
 
+        self.wake_threshold = device_wake_threshold(&fd, self.path(), false, log);
         self.fd = Some(fd);
         self.state = DspState::Setup;
 
@@ -221,7 +250,7 @@ impl Dsp {
         self.hw_caps = 0;
         self.skip = 0;
         self.buffer = CaptureBufferState::default();
-        self.wake_threshold.set(0);
+        self.wake_threshold = None;
     }
 
     #[cfg(test)]
@@ -333,7 +362,9 @@ impl Dsp {
         if self.state != DspState::Setup {
             return; // triggered channels can't retune; the next re-prime will
         }
-        self.wake_threshold.set(0);
+        if let Some(threshold) = &self.wake_threshold {
+            threshold.set(0);
+        }
         // The planner applies the format/rate policy; retain the kernel's
         // absolute bounds at the ioctl boundary.
         let ring = ring.clamp(MIN_BUFFER_BYTES, BUFFER_CAPACITY_MAX_BYTES);
@@ -614,7 +645,7 @@ impl Dsp {
             hw_caps: 0,
             stride,
             skip: 0,
-            wake_threshold: Cell::new(0),
+            wake_threshold: None,
             buffer: CaptureBufferState::default(),
         }
     }
@@ -639,7 +670,7 @@ pub(crate) struct DspWriter {
     pattern_silence_cache: Option<Box<[u8]>>,
     playback_delay_eighths: u32,
     frame_off: u32, // bytes into a frame a short write left the stream at (0 = aligned)
-    wake_threshold: Cell<u32>,
+    wake_threshold: Option<Cell<u32>>,
     buffer: PlaybackBufferState,
     #[cfg(debug_assertions)]
     prev_ns: u64,
@@ -777,7 +808,7 @@ impl DspWriter {
             pattern_silence_cache: None,
             playback_delay_eighths: 10,
             frame_off: 0,
-            wake_threshold: Cell::new(0),
+            wake_threshold: None,
             buffer: PlaybackBufferState::default(),
             #[cfg(debug_assertions)]
             prev_ns: 0,
@@ -822,6 +853,10 @@ impl DspWriter {
         self.descriptor().raw()
     }
 
+    pub(super) fn supports_device_wake(&self) -> bool {
+        self.wake_threshold.is_some()
+    }
+
     pub(crate) fn register_wake(
         &self,
         driver: &mut OssWakeDriver,
@@ -837,7 +872,7 @@ impl DspWriter {
         let threshold = playback_wake_threshold(buffer);
         install_wake_threshold(
             fd.raw(),
-            &self.wake_threshold,
+            self.wake_threshold.as_ref(),
             threshold,
             buffer.quantum_bytes,
         )?;
@@ -856,10 +891,11 @@ impl DspWriter {
         self.silence_pattern = pattern;
     }
 
-    pub(crate) fn open(&mut self) -> Result<(), Errno> {
+    pub(crate) fn open(&mut self, log: &Log) -> Result<(), Errno> {
         assert_eq!(self.state, DspState::Closed);
         let path = CString::new(self.path.clone()).unwrap();
         let fd = LibcFd::open(&path, libc::O_WRONLY | libc::O_NONBLOCK).ok_or_else(Errno::last)?;
+        self.wake_threshold = device_wake_threshold(&fd, self.path(), true, log);
         self.fd = Some(fd);
         self.state = DspState::Setup;
         Ok(())
@@ -880,7 +916,7 @@ impl DspWriter {
         self.hw_caps = 0;
         self.frame_off = 0;
         self.buffer = PlaybackBufferState::default();
-        self.wake_threshold.set(0);
+        self.wake_threshold = None;
     }
 
     // Stop the channel but keep the fd: SETTRIGGER(0) aborts, resets the ring
@@ -1005,7 +1041,9 @@ impl DspWriter {
     /// in-place retune path with a fill target the real ring cannot hold.
     pub(crate) fn set_buffer_size(&self, len: u32, fragment: u32) -> BufferLayout {
         assert_eq!(self.state, DspState::Setup);
-        self.wake_threshold.set(0);
+        if let Some(threshold) = &self.wake_threshold {
+            threshold.set(0);
+        }
         if fragment == 0 {
             // the fragment count field is 16 bits; an extreme oss.delay x quantum
             // request must clamp, not truncate
@@ -1500,7 +1538,7 @@ impl DspWriter {
             pattern_silence_cache: None,
             playback_delay_eighths: 10,
             frame_off: 0,
-            wake_threshold: Cell::new(0),
+            wake_threshold: None,
             buffer: PlaybackBufferState::default(),
             #[cfg(debug_assertions)]
             prev_ns: 0,
