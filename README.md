@@ -9,6 +9,20 @@ No other operating systems are supported.
 1. The plugin is only sufficiently complete to be used with the
 `node.features.audio.no-dsp=false` Wireplumber setting (which is the default).
 
+## Userspace OSS devices
+
+The monitor discovers named character devices such as `/dev/dsp.bose` when
+their provider registers them with `sndstat(4)`. For each direction with
+registered formats, rates and channel counts it creates a node, for example
+`dsp.bose.play`. These nodes use software volume and have lower automatic
+selection priority than physical OSS devices.
+
+The monitor checks registrations at startup, on relevant devd events and
+when it reconnects to devd. On stock FreeBSD 15.1 a registration can arrive
+after the devfs creation event. Restarting WirePlumber reads the new
+inventory. A provider that keeps its DSP registered while reconnecting to a
+backing device keeps its PipeWire node as well.
+
 ## Bitperfect / exclusive devices
 
 Devices in bitperfect mode (`sysctl dev.pcm.X.bitperfect=1`, usually together

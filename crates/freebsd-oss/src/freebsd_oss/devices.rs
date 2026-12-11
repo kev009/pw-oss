@@ -1,10 +1,11 @@
 use core::fmt::NumBuffer;
 use nix::errno::Errno;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_char, c_int};
 
 use super::abi::*;
 use super::sys::{LibcFd, NvList, NvRef, SysctlReader};
+use super::user_device::UserDevice;
 use crate::backend::{
     CatalogChange, CatalogError, CatalogGroupSnapshot, CatalogRescan, ConfigurationFlags,
     ConversionPath, DeliveryQuantum, DeviceKey, DeviceSnapshot, EndpointKey, EndpointSnapshot,
@@ -31,15 +32,14 @@ pub(crate) struct SndstatDspInfo {
 }
 
 // one packed snapshot of every sound device from sndstat(4)
-fn sndstat_snapshot() -> Option<NvList> {
+pub(super) fn sndstat_snapshot() -> Option<NvList> {
     let fd = LibcFd::open(c"/dev/sndstat", libc::O_RDONLY)?;
     NvList::unpack(&sndstat_snapshot_bytes(fd.raw())?)
 }
 
 // pcm unit numbers plus per-direction channel presence; user-registered
 // devices (virtual_oss) are excluded explicitly instead of by name prefix
-fn sndstat_pcm_devices() -> Option<Vec<(u32, bool, bool)>> {
-    let nvl = sndstat_snapshot()?;
+fn sndstat_pcm_devices(nvl: &NvList) -> Vec<(u32, bool, bool)> {
     let mut out = vec![];
     for dev in nvl.root().nvlist_array(c"dsps") {
         if dev.boolean(c"from_user").unwrap_or(false) {
@@ -58,13 +58,13 @@ fn sndstat_pcm_devices() -> Option<Vec<(u32, bool, bool)>> {
             dev.number(c"rchan").unwrap_or(0) > 0,
         ));
     }
-    Some(out)
+    out
 }
 
 #[cfg(test)]
 pub(super) fn snd_dummy_unit() -> Option<u32> {
     let mut sysctl = SysctlReader::new();
-    sndstat_pcm_devices()?
+    sndstat_pcm_devices(&sndstat_snapshot()?)
         .into_iter()
         .map(|(unit, _, _)| unit)
         .find(|unit| {
@@ -310,6 +310,14 @@ fn exclusive_rate_fallback(nv: &SndstatDspInfo, mut rates: Vec<u32>) -> Vec<u32>
 }
 
 pub(crate) fn probe_caps(path: &str, play: bool) -> Option<StreamCaps> {
+    if let Some(name) = path.strip_prefix("/dev/")
+        && super::user_device::is_named_dsp(name)
+        && let Some(device) = UserDevice::lookup(name)
+    {
+        // A userspace provider may stall even a nonblocking open. Its sndstat
+        // registration already describes the stream formats for each direction.
+        return device.caps(play);
+    }
     let native = sndstat_dsp_info(path.trim_start_matches("/dev/"), play);
 
     // An exclusive channel (bitperfect or vchans off) negotiates the native
@@ -451,13 +459,6 @@ pub(crate) fn delivery_quantum(devnode: &str, play: bool) -> DeliveryQuantum {
     }
     quantum
 }
-fn read_sndstat() -> Result<Vec<u32>, Errno> {
-    // sndstat's nvlist interface; the plugin assumes FreeBSD 14.4+
-    sndstat_pcm_devices()
-        .map(|devs| devs.into_iter().map(|(unit, _, _)| unit).collect())
-        .ok_or(Errno::ENXIO)
-}
-
 #[derive(Debug)]
 struct PcmDevice {
     index: u32,
@@ -502,8 +503,94 @@ fn group_pcm_devices_by_parent(indexes: &[u32]) -> BTreeMap<String, Vec<u32>> {
     indexes_by_parent
 }
 
-fn read_device_groups() -> Result<BTreeMap<String, Vec<u32>>, Errno> {
-    read_sndstat().map(|indexes| group_pcm_devices_by_parent(&indexes))
+#[derive(Debug, Eq, PartialEq)]
+enum DeviceGroup {
+    Pcm(Vec<u32>),
+    User { id: u32, device: UserDevice },
+}
+
+impl DeviceGroup {
+    fn object_id(&self) -> u32 {
+        match self {
+            Self::Pcm(units) => units[0],
+            Self::User { id, .. } => *id,
+        }
+    }
+
+    fn diagnostic(&self, key: &str) -> String {
+        match self {
+            Self::Pcm(units) => format!("{key} ({units:?})"),
+            Self::User { .. } => key.into(),
+        }
+    }
+
+    fn snapshot(&self, key: &str) -> CatalogGroupSnapshot {
+        match self {
+            Self::Pcm(units) => {
+                group_snapshot(key, units).expect("PCM groups contain at least one unit")
+            }
+            Self::User { id, device } => CatalogGroupSnapshot {
+                object_id: *id,
+                key: DeviceKey::qualified(super::identity::DEVICE_API, key),
+                properties: vec![
+                    (super::identity::PARENT_DEVICE.into(), key.into()),
+                    (super::identity::USER_DEVICE.into(), device.name.clone()),
+                ],
+            },
+        }
+    }
+}
+
+type Groups = BTreeMap<String, DeviceGroup>;
+
+fn read_device_groups(previous: &Groups) -> Result<Groups, Errno> {
+    let nvl = sndstat_snapshot().ok_or(Errno::ENXIO)?;
+    let units = sndstat_pcm_devices(&nvl)
+        .into_iter()
+        .map(|(unit, _, _)| unit)
+        .collect::<Vec<_>>();
+    let groups = group_pcm_devices_by_parent(&units)
+        .into_iter()
+        .map(|(key, units)| (key, DeviceGroup::Pcm(units)))
+        .collect();
+    let mut users = BTreeMap::new();
+    for device in nvl
+        .root()
+        .nvlist_array(c"dsps")
+        .into_iter()
+        .filter_map(UserDevice::from_entry)
+    {
+        users.entry(device.name.clone()).or_insert(device);
+    }
+    Ok(with_user_groups(groups, users, previous))
+}
+
+fn with_user_groups(
+    mut groups: Groups,
+    users: BTreeMap<String, UserDevice>,
+    previous: &Groups,
+) -> Groups {
+    // Keep existing SPA ids across scans. If a new PCM group needs a user's
+    // id, move just that user. WirePlumber indexes managed objects by id.
+    let mut used: BTreeSet<u32> = groups.values().map(DeviceGroup::object_id).collect();
+    let mut pending = Vec::new();
+    for (key, device) in users {
+        if groups.contains_key(&key) {
+            continue;
+        }
+        if let Some(DeviceGroup::User { id, .. }) = previous.get(&key)
+            && used.insert(*id)
+        {
+            groups.insert(key, DeviceGroup::User { id: *id, device });
+        } else {
+            pending.push((key, device));
+        }
+    }
+    let mut free = (0..u32::MAX).filter(|id| !used.contains(id));
+    for ((key, device), id) in pending.into_iter().zip(&mut free) {
+        groups.insert(key, DeviceGroup::User { id, device });
+    }
+    groups
 }
 
 fn list_audio_devices(indexes: &[u32]) -> Vec<PcmDevice> {
@@ -512,7 +599,7 @@ fn list_audio_devices(indexes: &[u32]) -> Vec<PcmDevice> {
     // Direction support from the nvlist channel counts (vchans on or off);
     // dev.pcm.N.mode (1 = mixer, 2 = play, 4 = rec) only covers a transient
     // nvlist failure.
-    let chans = sndstat_pcm_devices();
+    let chans = sndstat_snapshot().as_ref().map(sndstat_pcm_devices);
 
     for index in indexes {
         if let Some(desc) = read_pcm_device_description(&mut sysctl, *index)
@@ -622,7 +709,7 @@ fn group_snapshot(key: &str, indexes: &[u32]) -> Option<CatalogGroupSnapshot> {
 }
 
 pub(crate) struct DeviceCatalog {
-    groups: BTreeMap<String, Vec<u32>>,
+    groups: Groups,
 }
 
 impl DeviceCatalog {
@@ -635,7 +722,7 @@ impl DeviceCatalog {
     }
 
     pub(crate) fn scan() -> Result<Self, CatalogError> {
-        read_device_groups()
+        read_device_groups(&Groups::new())
             .map(|groups| Self { groups })
             .map_err(|error| CatalogError::new(error as i32, error.desc()))
     }
@@ -643,7 +730,7 @@ impl DeviceCatalog {
     pub(crate) fn snapshots(&self) -> Vec<CatalogGroupSnapshot> {
         self.groups
             .iter()
-            .filter_map(|(key, indexes)| group_snapshot(key, indexes))
+            .map(|(key, group)| group.snapshot(key))
             .collect()
     }
 
@@ -654,7 +741,7 @@ impl DeviceCatalog {
     fn rescan_with(
         &mut self,
         detached: &[String],
-        read: impl FnOnce() -> Result<BTreeMap<String, Vec<u32>>, nix::errno::Errno>,
+        read: impl FnOnce(&Groups) -> Result<Groups, Errno>,
     ) -> CatalogRescan {
         let mut changes = Vec::new();
         // Force-retract a named group before reading sndstat. A fast replug can
@@ -668,7 +755,7 @@ impl DeviceCatalog {
             {
                 self.groups
                     .iter()
-                    .find(|(_, indexes)| indexes.contains(&unit))
+                    .find(|(_, group)| matches!(group, DeviceGroup::Pcm(units) if units.contains(&unit)))
                     .map(|(key, _)| key.clone())
             } else if self.groups.contains_key(subject) {
                 Some(subject.clone())
@@ -676,17 +763,16 @@ impl DeviceCatalog {
                 None
             };
             if let Some(key) = key
-                && let Some(indexes) = self.groups.remove(&key)
-                && let Some(object_id) = indexes.first().copied()
+                && let Some(group) = self.groups.remove(&key)
             {
                 changes.push(CatalogChange::Removed {
-                    object_id,
-                    diagnostic: format!("{key} ({indexes:?}) on detach"),
+                    object_id: group.object_id(),
+                    diagnostic: format!("{} on detach", group.diagnostic(&key)),
                 });
             }
         }
 
-        let new_groups = match read() {
+        let new_groups = match read(&self.groups) {
             Ok(groups) => groups,
             Err(error) => {
                 return CatalogRescan {
@@ -696,23 +782,19 @@ impl DeviceCatalog {
             }
         };
         let old_groups = std::mem::replace(&mut self.groups, new_groups);
-        for (key, indexes) in &old_groups {
-            if self.groups.get(key) != Some(indexes)
-                && let Some(object_id) = indexes.first().copied()
-            {
+        for (key, group) in &old_groups {
+            if self.groups.get(key) != Some(group) {
                 changes.push(CatalogChange::Removed {
-                    object_id,
-                    diagnostic: format!("{key} ({indexes:?})"),
+                    object_id: group.object_id(),
+                    diagnostic: group.diagnostic(key),
                 });
             }
         }
-        for (key, indexes) in &self.groups {
-            if old_groups.get(key) != Some(indexes)
-                && let Some(snapshot) = group_snapshot(key, indexes)
-            {
+        for (key, group) in &self.groups {
+            if old_groups.get(key) != Some(group) {
                 changes.push(CatalogChange::Added {
-                    snapshot,
-                    diagnostic: format!("{key} ({indexes:?})"),
+                    snapshot: group.snapshot(key),
+                    diagnostic: group.diagnostic(key),
                 });
             }
         }
@@ -965,12 +1047,53 @@ mod tests {
     }
 
     #[test]
+    fn named_device_ids_survive_rescans_and_yield_to_new_pcm_groups() {
+        let users = || {
+            ["dsp.a", "dsp.b"]
+                .into_iter()
+                .map(|name| (name.to_owned(), super::UserDevice::test_playback(name)))
+                .collect()
+        };
+        let pcms = || BTreeMap::from([("hdaa0".into(), super::DeviceGroup::Pcm(vec![0]))]);
+        let original = super::with_user_groups(pcms(), users(), &BTreeMap::new());
+        assert_eq!(original["dsp.a"].object_id(), 1);
+        assert_eq!(original["dsp.b"].object_id(), 2);
+        let mut catalog = DeviceCatalog { groups: original };
+        assert!(
+            catalog
+                .rescan_with(&[], |previous| Ok(super::with_user_groups(
+                    pcms(),
+                    users(),
+                    previous
+                )))
+                .changes
+                .is_empty()
+        );
+
+        let result = catalog.rescan_with(&[], |previous| {
+            let mut groups = pcms();
+            groups.insert("uaudio0".into(), super::DeviceGroup::Pcm(vec![1]));
+            Ok(super::with_user_groups(groups, users(), previous))
+        });
+        assert_eq!(catalog.groups["dsp.a"].object_id(), 3);
+        assert_eq!(catalog.groups["dsp.b"].object_id(), 2);
+        assert!(matches!(
+            result.changes.as_slice(),
+            [
+                crate::backend::CatalogChange::Removed { object_id: 1, .. },
+                crate::backend::CatalogChange::Added { .. },
+                crate::backend::CatalogChange::Added { .. },
+            ]
+        ));
+    }
+
+    #[test]
     fn detach_survives_a_failed_catalog_read() {
         let mut catalog = DeviceCatalog {
-            groups: BTreeMap::from([("usb-dac".to_string(), vec![3, 4])]),
+            groups: BTreeMap::from([("usb-dac".to_string(), super::DeviceGroup::Pcm(vec![3, 4]))]),
         };
 
-        let result = catalog.rescan_with(&["pcm3".to_string()], || Err(nix::errno::Errno::EIO));
+        let result = catalog.rescan_with(&["pcm3".to_string()], |_| Err(nix::errno::Errno::EIO));
 
         assert_eq!(
             result.changes,
@@ -986,11 +1109,14 @@ mod tests {
     #[test]
     fn detach_retracts_and_readds_an_identical_replacement() {
         let mut catalog = DeviceCatalog {
-            groups: BTreeMap::from([("usb-dac".to_string(), vec![3, 4])]),
+            groups: BTreeMap::from([("usb-dac".to_string(), super::DeviceGroup::Pcm(vec![3, 4]))]),
         };
 
-        let result = catalog.rescan_with(&["pcm3".to_string()], || {
-            Ok(BTreeMap::from([("usb-dac".to_string(), vec![3, 4])]))
+        let result = catalog.rescan_with(&["pcm3".to_string()], |_| {
+            Ok(BTreeMap::from([(
+                "usb-dac".to_string(),
+                super::DeviceGroup::Pcm(vec![3, 4]),
+            )]))
         });
 
         assert!(result.error.is_none());

@@ -9,6 +9,7 @@ mod mixer;
 #[cfg(test)]
 mod native_tests;
 mod sys;
+mod user_device;
 
 use abi::{
     AFMT_A_LAW, AFMT_F32_BE, AFMT_F32_LE, AFMT_MU_LAW, AFMT_S8, AFMT_S16_BE, AFMT_S16_LE,

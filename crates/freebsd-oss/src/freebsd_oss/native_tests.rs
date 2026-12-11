@@ -1,5 +1,5 @@
 //! Kernel-backed integration coverage. These tests are ignored by default and
-//! run only in the FreeBSD CI VM after loading snd_dummy(4).
+//! run only in the FreeBSD CI VM with snd_dummy(4) and cuse(3).
 
 mod spa_host;
 
@@ -280,6 +280,94 @@ fn assert_expected_wake_mode() -> bool {
         );
     }
     enriched
+}
+
+#[test]
+#[ignore = "requires FreeBSD Virtual OSS and permission to create a CUSE device"]
+fn registered_virtual_oss_device_lifecycle() {
+    use super::identity::{OssDeviceInit, USER_DEVICE};
+    use crate::backend::{DeviceInit, StreamDirection};
+
+    struct Provider(std::process::Child);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let name = format!("dsp.pwtest{}", std::process::id());
+    let provider = Provider(
+        Command::new("/usr/sbin/virtual_oss")
+            .args([
+                "-C",
+                "2",
+                "-c",
+                "2",
+                "-r",
+                "48000",
+                "-b",
+                "16",
+                "-s",
+                "4ms",
+                "-f",
+                "/dev/null",
+                "-d",
+                &name,
+            ])
+            .spawn()
+            .expect("start a null-backed Virtual OSS provider"),
+    );
+    let mut catalog = wait_until(Duration::from_secs(10), || {
+        let catalog = DeviceCatalog::scan().ok()?;
+        catalog
+            .snapshots()
+            .iter()
+            .any(|group| {
+                group
+                    .properties
+                    .iter()
+                    .any(|(key, value)| key == USER_DEVICE && value == &name)
+            })
+            .then_some(catalog)
+    })
+    .expect("Virtual OSS must appear in a startup scan");
+    let mut groups = catalog.snapshots().into_iter().filter(|group| {
+        group
+            .properties
+            .iter()
+            .any(|(key, value)| key == USER_DEVICE && value == &name)
+    });
+    let group = groups.next().unwrap();
+    assert!(groups.next().is_none());
+    let mut init = OssDeviceInit::default();
+    for (key, value) in &group.properties {
+        init.parse(key, value);
+    }
+    assert!(init.is_complete());
+    let snapshot = init.snapshot().unwrap();
+    assert_eq!(snapshot.endpoints.len(), 2);
+    assert!(RouteController::probe(&snapshot).1.is_empty());
+    let sink = snapshot
+        .endpoints
+        .iter()
+        .find(|ep| ep.direction == StreamDirection::Playback)
+        .unwrap();
+    assert_eq!(sink.locator.value, format!("/dev/{name}"));
+    let caps = probe_caps(&sink.locator.value, true).unwrap();
+    assert!(caps.admits(SPA_AUDIO_FORMAT_S16_LE, 2, None, 48_000));
+    let config = default_config();
+    let mut stream = DspWriter::new(&sink.locator.value);
+    let applied = configure_playback(&mut stream, &config, &Log::test_null()).unwrap();
+    assert_eq!(applied.actual_config, config);
+    drop(stream);
+
+    drop(provider);
+    wait_until(Duration::from_secs(10), || {
+        catalog.rescan(&[]).changes.into_iter().any(|change|
+            matches!(change, CatalogChange::Removed { object_id, .. } if object_id == group.object_id)
+        ).then_some(())
+    }).expect("the named group must be removed when the provider exits");
 }
 
 #[test]

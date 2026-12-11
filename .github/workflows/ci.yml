@@ -78,6 +78,7 @@ jobs:
             service devd onestatus || service devd onestart
             kldstat -q -m snd_dummy || kldload snd_dummy
             test -e /dev/dsp.dummy
+            test -c /dev/cuse || kldload cuse
           run: |
             set -eu
             export LIBCLANG_PATH=/usr/local/llvm19/lib
@@ -121,7 +122,7 @@ jobs:
             # hardware: format/duplex geometry, queue/xrun recovery, devd and
             # module hotplug, and node processing. Route probing is read-only;
             # these tests perform no mixer writes.
-            echo "==> snd_dummy kernel integration"
+            echo "==> snd_dummy and Virtual OSS kernel integration"
             cargo test --locked -p spa-kitchen-sink-freebsd-oss freebsd_oss::native_tests:: -- --ignored --nocapture --test-threads=1
 
             # Optimized path: timing / DLL / wake logic can differ under -O.

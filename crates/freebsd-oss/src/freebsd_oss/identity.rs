@@ -26,6 +26,8 @@ pub(crate) const SOURCE_COMMAND_PREFIX: &str = "oss-source: ";
 pub(crate) const PARENT_DEVICE: &str = "api.freebsd-oss.pcm-parent";
 /// Comma-separated PCM unit numbers belonging to an aggregate.
 pub(crate) const DEVICE_INDEXES: &str = "api.freebsd-oss.pcm-devices";
+/// Named userspace DSP registered with sndstat.
+pub(crate) const USER_DEVICE: &str = "api.freebsd-oss.user-device";
 /// Stream device path passed from the device object to a source or sink.
 pub(crate) const STREAM_PATH: &str = "api.freebsd-oss.dsp-path";
 /// Creation-time switch forcing the portable timer wake path.
@@ -82,6 +84,7 @@ pub(crate) const fn wake_diagnostic(kind: WakeDiagnostic) -> &'static str {
 pub(crate) struct OssDeviceInit {
     parent_name: Option<String>,
     units: Vec<u32>,
+    user_device: Option<String>,
 }
 
 impl OssDeviceInit {
@@ -95,6 +98,7 @@ impl OssDeviceInit {
 
     pub(crate) fn parse(&mut self, key: &str, value: &str) {
         match key {
+            USER_DEVICE => self.user_device = Some(value.to_string()),
             PARENT_DEVICE => self.parent_name = Some(value.to_string()),
             DEVICE_INDEXES => self
                 .units
@@ -282,10 +286,16 @@ impl DeviceInit for OssDeviceInit {
     }
 
     fn is_complete(&self) -> bool {
-        !self.units().is_empty()
+        match &self.user_device {
+            Some(name) => self.units.is_empty() && super::user_device::is_named_dsp(name),
+            None => !self.units.is_empty(),
+        }
     }
 
     fn snapshot(&self) -> Option<crate::backend::DeviceSnapshot> {
+        if let Some(name) = &self.user_device {
+            return Some(super::user_device::UserDevice::lookup(name)?.snapshot());
+        }
         super::devices::device_snapshot(self.units())
     }
 
