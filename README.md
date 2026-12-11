@@ -19,9 +19,9 @@ write-only desktop user sees just `dsp.bose.play`. These nodes use software
 volume and have lower automatic selection priority than physical OSS devices.
 
 The monitor checks registrations at startup, on relevant devd events and
-when it reconnects to devd. On stock FreeBSD 15.1 a registration can arrive
-after the devfs creation event. Restarting WirePlumber reads the new
-inventory. A provider that keeps its DSP registered while reconnecting to a
+when it reconnects to devd. If a named DSP appears before its provider
+registers it with sndstat, the monitor retries every 250 ms for up to eight
+checks. A later registration is picked up on the next inventory refresh. A provider that keeps its DSP registered while reconnecting to a
 backing device keeps its PipeWire node as well.
 
 ## Bitperfect / exclusive devices
