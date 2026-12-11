@@ -389,6 +389,22 @@ fn merge_catalog_signal(
 }
 
 fn decode_catalog_signal(line: &str) -> Option<CatalogSignal> {
+    let mut fields = line.split_ascii_whitespace();
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some("!system=SND"), Some("subsystem=SNDSTAT"), Some("type=CHANGE")) => {
+            return Some(CatalogSignal::Attached);
+        }
+        (Some("!system=DEVFS"), Some("subsystem=CDEV"), Some("type=CREATE" | "type=DESTROY"))
+            if fields.any(|field| {
+                field
+                    .strip_prefix("cdev=")
+                    .is_some_and(super::user_device::is_named_dsp)
+            }) =>
+        {
+            return Some(CatalogSignal::Attached);
+        }
+        _ => {}
+    }
     let groups = regex::regex!(r"^([\+-])((?:pcm|uaudio)\d+)").captures(line)?;
     if groups.get(1)?.as_str() == "-" {
         Some(CatalogSignal::Detached(groups.get(2)?.as_str().to_string()))
@@ -665,6 +681,20 @@ mod tests {
             Some(CatalogSignal::Attached)
         );
         assert_eq!(decode_catalog_signal("!system=USB"), None);
+        for payload in [
+            "!system=DEVFS subsystem=CDEV type=CREATE cdev=dsp.bose",
+            "!system=DEVFS subsystem=CDEV type=DESTROY cdev=dsp.bose",
+            "!system=SND subsystem=SNDSTAT type=CHANGE",
+        ] {
+            assert_eq!(
+                decode_catalog_signal(payload),
+                Some(CatalogSignal::Attached)
+            );
+        }
+        assert_eq!(
+            decode_catalog_signal("!system=DEVFS subsystem=CDEV type=CREATE cdev=ttyU0"),
+            None
+        );
 
         assert_eq!(
             decode_mixer_event("!system=SND subsystem=CONN type=OUT cdev=dsp12"),

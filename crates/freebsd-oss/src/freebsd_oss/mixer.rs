@@ -363,7 +363,17 @@ impl RouteController {
     pub(crate) fn probe(snapshot: &DeviceSnapshot) -> (Self, Vec<RouteSnapshot>) {
         let mut devices = BTreeMap::<u32, (bool, bool)>::new();
         for endpoint in &snapshot.endpoints {
-            let directions = devices.entry(endpoint.object_id / 2).or_default();
+            // Child object ids are local to a SPA device. Only a numbered
+            // kernel DSP owns the corresponding /dev/mixerN.
+            let Some(unit) = endpoint
+                .locator
+                .value
+                .strip_prefix("/dev/dsp")
+                .and_then(|suffix| suffix.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let directions = devices.entry(unit).or_default();
             match endpoint.direction {
                 StreamDirection::Playback => directions.0 = true,
                 StreamDirection::Capture => directions.1 = true,
