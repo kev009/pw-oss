@@ -589,10 +589,12 @@ fn native_snd_dummy_kernel_pcm_lifecycle() {
         ));
     }
 
+    let capture_caps = probe_caps(&path, false).unwrap();
     let mut playback = DspWriter::new(&path);
     let applied = configure_playback(&mut playback, &config, &log)
         .expect("snd_dummy playback must configure");
     assert_eq!(applied.actual_config, config);
+    assert_eq!(probe_caps(&path, false).as_ref(), Some(&capture_caps));
     let playback_request = PlaybackBufferRequest {
         period_bytes: 4_096,
         graph_rate: 48_000,

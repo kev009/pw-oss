@@ -2,7 +2,7 @@
 > FreeBSD ports packaging (`audio/pipewire-spa-oss-ng`).
 
 This repo contains a very basic FreeBSD sound input/output plugin for PipeWire.
-No other operating systems are supported.
+The oldest supported release is FreeBSD 14.5, on a best-effort basis.
 
 ## Limitations
 

@@ -90,9 +90,6 @@ pub(super) struct oss_audioinfo {
 
 unsafe impl IoctlPod for oss_audioinfo {}
 
-// sys/dev/sound/pcm/matrix.h: SETCHANNELS requests are clamped to this
-const SND_CHN_MAX: c_int = 8;
-
 pub(super) const PCM_ENABLE_INPUT: c_int = 0x00000001;
 pub(super) const PCM_ENABLE_OUTPUT: c_int = 0x00000002;
 
@@ -206,10 +203,6 @@ pub(super) fn channel_caps(fd: c_int) -> u32 {
     ioctl_int(fd, SNDCTL_DSP_GETCAPS, 0).map_or(0, |caps| caps as u32)
 }
 
-pub(super) fn engine_info(fd: c_int) -> Option<oss_audioinfo> {
-    engine_info_at(fd, -1)
-}
-
 pub(super) fn engine_info_at(fd: c_int, device: c_int) -> Option<oss_audioinfo> {
     let mut info = ioctl_zeroed::<oss_audioinfo>();
     info.dev = device;
@@ -221,7 +214,13 @@ pub(super) fn probe_min_channels(fd: c_int) -> Option<c_int> {
 }
 
 pub(super) fn probe_max_channels(fd: c_int) -> Option<c_int> {
-    ioctl_int(fd, SNDCTL_DSP_CHANNELS, SND_CHN_MAX)
+    // The PCM matrix clamps ordinary channels to eight. Bitperfect devices
+    // can grant wider layouts, up to the number PipeWire can represent.
+    ioctl_int(
+        fd,
+        SNDCTL_DSP_CHANNELS,
+        libspa::sys::SPA_AUDIO_MAX_CHANNELS as c_int,
+    )
 }
 
 pub(super) fn probe_rate(fd: c_int, rate: c_int) -> Option<c_int> {
