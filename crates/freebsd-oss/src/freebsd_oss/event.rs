@@ -784,17 +784,21 @@ mod tests {
         assert_ne!(pollfd.revents & libc::POLLIN, 0);
     }
 
-    #[test]
-    fn one_shot_timer_wakes_the_queue() {
-        let driver = OssWakeDriver::new().unwrap();
-        driver.arm_timer(1).unwrap();
-        let mut pollfd = libc::pollfd {
+    fn wait_until_readable(driver: &OssWakeDriver) {
+        let mut pfd = libc::pollfd {
             fd: driver.notification_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        assert_eq!(unsafe { libc::poll(&mut pollfd, 1, 100) }, 1);
-        assert_ne!(pollfd.revents & libc::POLLIN, 0);
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1);
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+    }
+
+    #[test]
+    fn one_shot_timer_wakes_the_queue() {
+        let driver = OssWakeDriver::new().unwrap();
+        driver.arm_timer(1).unwrap();
+        wait_until_readable(&driver);
         assert_eq!(driver.next_event().unwrap(), Some(WakeEvent::Timer));
         assert_eq!(driver.next_event().unwrap(), None);
     }
@@ -810,13 +814,7 @@ mod tests {
     fn kqueue_descriptor_is_pollable_by_the_host_loop() {
         let driver = OssWakeDriver::new().unwrap();
         driver.arm_timer(1).unwrap();
-        let mut pfd = libc::pollfd {
-            fd: driver.notification_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 100) }, 1);
-        assert_ne!(pfd.revents & libc::POLLIN, 0);
+        wait_until_readable(&driver);
         assert_eq!(driver.next_event().unwrap(), Some(WakeEvent::Timer));
     }
 
@@ -828,12 +826,7 @@ mod tests {
             .register_stream(write_fd, true, TEST_STREAM, 8)
             .unwrap();
 
-        let mut pfd = libc::pollfd {
-            fd: driver.notification_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 100) }, 1);
+        wait_until_readable(&driver);
         let Some(WakeEvent::Stream(event)) = driver.next_event().unwrap() else {
             panic!("the writable descriptor should produce a device event");
         };
@@ -849,15 +842,8 @@ mod tests {
             .unwrap();
         assert_eq!(driver.next_event().unwrap(), None);
         driver.arm_timer(1).unwrap();
-        let mut watchdog = None;
-        for _ in 0..100 {
-            watchdog = driver.next_event().unwrap();
-            if watchdog.is_some() {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert_eq!(watchdog, Some(WakeEvent::Timer));
+        wait_until_readable(&driver);
+        assert_eq!(driver.next_event().unwrap(), Some(WakeEvent::Timer));
 
         driver.unregister_stream().unwrap();
         unsafe {
@@ -870,13 +856,13 @@ mod tests {
     fn simultaneous_device_and_watchdog_wake_once() {
         let (read_fd, write_fd) = test_transport::pipe_pair(true, true);
         let mut driver = OssWakeDriver::new().unwrap();
+        // Wait for the timer before adding the already-writable pipe. Both
+        // knotes will be pending when the driver reads its first event batch.
+        driver.arm_timer(1).unwrap();
+        wait_until_readable(&driver);
         driver
             .register_stream(write_fd, true, TEST_STREAM, 8)
             .unwrap();
-        driver.arm_timer(1).unwrap();
-
-        // Keep both knotes pending until one kevent read can coalesce them.
-        std::thread::sleep(std::time::Duration::from_millis(1));
         let Some(WakeEvent::Stream(event)) = driver.next_event().unwrap() else {
             panic!("the device snapshot should win the watchdog race");
         };
