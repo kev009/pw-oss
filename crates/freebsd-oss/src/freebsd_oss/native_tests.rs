@@ -4,6 +4,8 @@
 mod spa_host;
 
 use std::ffi::c_int;
+use std::fs::File;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,7 @@ use nix::errno::Errno;
 use super::backend::{channel_positions, configure_capture, configure_playback};
 use super::devices::{
     DeviceCatalog, device_snapshot, open_failure_diagnostic, snd_dummy_unit, sndstat_dsp_info,
+    sndstat_snapshot,
 };
 use super::identity::DEVICE_INDEXES;
 use super::{
@@ -92,6 +95,33 @@ fn command_succeeds(program: &str, args: &[&str]) {
         .status()
         .unwrap_or_else(|error| panic!("failed to execute {program}: {error}"));
     assert!(status.success(), "{program} {args:?} failed: {status}");
+}
+
+// Leave one primary channel free for the stream under test. snd_dummy's
+// channel count varies between kernel versions.
+fn hold_spare_channels(path: &str, playback: bool) -> Vec<File> {
+    let snapshot = sndstat_snapshot().expect("read snd_dummy channel counts");
+    let devnode = path.strip_prefix("/dev/").unwrap();
+    let count = snapshot
+        .root()
+        .nvlist_array(c"dsps")
+        .into_iter()
+        .find(|dev| {
+            !dev.boolean(c"from_user").unwrap_or(false) && dev.string(c"devnode") == Some(devnode)
+        })
+        .and_then(|dev| dev.number(if playback { c"pchan" } else { c"rchan" }))
+        .expect("sndstat must report the primary channel count");
+    assert!(count > 0);
+    (1..count)
+        .map(|_| {
+            File::options()
+                .read(!playback)
+                .write(playback)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .expect("open spare snd_dummy channel")
+        })
+        .collect()
 }
 
 fn catalog_contains_unit(catalog: &DeviceCatalog, unit: u32) -> bool {
@@ -481,6 +511,8 @@ fn native_snd_dummy_bitperfect_policy_and_exclusive_open() {
     assert_bitperfect_caps(&playback_caps);
     assert_bitperfect_caps(&capture_caps);
 
+    let spare_playback = hold_spare_channels(&path, true);
+    let spare_capture = hold_spare_channels(&path, false);
     let log = Log::test_null();
     let playback_config = config(SPA_AUDIO_FORMAT_S24_LE, 8_000, 6);
     let mut playback = DspWriter::new(&path);
@@ -524,6 +556,7 @@ fn native_snd_dummy_bitperfect_policy_and_exclusive_open() {
 
     capture.close();
     playback.close();
+    drop((spare_playback, spare_capture));
     drop(mode);
     for (key, expected) in original_sysctls {
         assert_eq!(read_sysctl(&key), expected, "{key} was not restored");
@@ -859,5 +892,6 @@ fn native_snd_dummy_spa_suspend_releases_exclusive_device() {
     })
     .expect("sndstat did not publish direct exclusive playback state");
 
+    let _spare_playback = hold_spare_channels(&path, true);
     spa_host::run_sink_smoke_at(&path, 8_000);
 }
