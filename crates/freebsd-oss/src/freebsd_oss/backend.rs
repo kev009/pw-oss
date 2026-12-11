@@ -115,14 +115,13 @@ fn configure_outcome(
                 .min(u64::from(u32::MAX)) as u32,
         )
     };
+    let capacity = super::buffer::BUFFER_LIMITS.capacity(actual_config.stride, actual_config.rate);
     let buffer_constraints = BufferConstraints {
-        capacity_limit_bytes: Some(super::buffer::buffer_capacity_limit(
-            actual_config.stride,
-            actual_config.rate,
-        )),
+        capacity_limit_bytes: Some(capacity),
         quantum_cap_frames: super::buffer::advertised_quantum_cap_frames(
             actual_config.stride,
             actual_config.rate,
+            capacity,
         ),
         quantum_cap_basis: Some("4 periods"),
     };

@@ -726,6 +726,36 @@ fn native_snd_dummy_kernel_pcm_lifecycle() {
 }
 
 #[test]
+#[ignore = "requires the FreeBSD snd_dummy kernel module"]
+fn native_snd_dummy_high_rate_buffer_capacity() {
+    let (_, path) = assert_dummy_available();
+    let mut playback = DspWriter::new(&path);
+    let config = config(SPA_AUDIO_FORMAT_S32_LE, 192_000, 8);
+    let applied = configure_playback(&mut playback, &config, &Log::test_null()).unwrap();
+    assert_eq!(applied.actual_config, config);
+    let limit = applied.buffer_constraints.capacity_limit_bytes.unwrap();
+
+    // A 256 KiB request fits the scaled soft ring at this byte rate.
+    // Use the default 1 KiB fragments so the kernel limits the request.
+    let requested = 256 * 1024;
+    let granted = playback.set_buffer_size(requested, 0).capacity_bytes;
+    eprintln!(
+        "snd_dummy at 192 kHz: published limit {limit}, requested {requested}, granted {granted}"
+    );
+
+    let osreldate = super::sys::SysctlReader::new()
+        .read_u32("kern.osreldate")
+        .unwrap();
+    // Some stable/CURRENT snapshots gained larger rings without an
+    // osreldate bump. A conservative published limit is valid there.
+    if matches!(osreldate, 1_501_501 | 1_600_019) {
+        assert!(granted >= requested.min(limit));
+    } else {
+        assert_eq!(granted, requested.min(limit));
+    }
+}
+
+#[test]
 #[ignore = "requires root and the FreeBSD snd_dummy kernel module"]
 fn native_snd_dummy_bitperfect_policy_and_exclusive_open() {
     let (unit, path) = assert_dummy_available();

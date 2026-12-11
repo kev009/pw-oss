@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::abi::*;
 use super::buffer::{
-    BUFFER_CAPACITY_MAX_BYTES, MIN_BUFFER_BYTES, capture_applied_geometry, capture_buffer_plan,
+    BUFFER_LIMITS, MIN_BUFFER_BYTES, capture_applied_geometry, capture_buffer_plan,
     playback_applied_geometry, playback_buffer_plan, playback_retuned_geometry,
 };
 use super::devices::delivery_quantum;
@@ -367,7 +367,7 @@ impl Dsp {
         }
         // The planner applies the format/rate policy; retain the kernel's
         // absolute bounds at the ioctl boundary.
-        let ring = ring.clamp(MIN_BUFFER_BYTES, BUFFER_CAPACITY_MAX_BYTES);
+        let ring = ring.clamp(MIN_BUFFER_BYTES, BUFFER_LIMITS.max_bytes);
         if fragment == 0 {
             set_fragment(self.raw_fd(), (ring >> 10).min(u16::MAX as u32) as u16, 10);
         // 1 KiB fragments
@@ -1061,7 +1061,8 @@ impl DspWriter {
             // Keep the request explicit at 65535 instead of encoding that
             // special value; chn_resizebuf rounds it to 65536 and grants the
             // same 4 MiB ring for 64-byte fragments.
-            let max_count = BUFFER_CAPACITY_MAX_BYTES
+            let max_count = BUFFER_LIMITS
+                .max_bytes
                 .checked_div(fragment)
                 .unwrap_or(2)
                 .min(u16::MAX as u32);
