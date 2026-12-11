@@ -9,10 +9,10 @@ mod nv;
 pub(crate) use devd::DevdSocket;
 pub(crate) use nv::{NvList, NvRef};
 
-// FreeBSD has provided kqueue1 since 14.0. The libc crate currently only
-// declares it for NetBSD.
+// FreeBSD libc entry points missing from the Rust bindings.
 unsafe extern "C" {
     fn kqueue1(flags: c_int) -> c_int;
+    fn fdevname_r(fd: c_int, buf: *mut libc::c_char, len: c_int) -> *mut libc::c_char;
 }
 
 pub(crate) struct LibcFd(OwnedFd);
@@ -34,6 +34,18 @@ impl LibcFd {
 
     pub(crate) fn raw(&self) -> RawFd {
         self.0.as_raw_fd()
+    }
+
+    pub(super) fn device_name(&self) -> Option<String> {
+        let mut buf = [0; libc::NAME_MAX as usize + 1];
+        let name = unsafe { fdevname_r(self.raw(), buf.as_mut_ptr(), buf.len() as c_int) };
+        if name.is_null() {
+            return None;
+        }
+        unsafe { CStr::from_ptr(name) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
     }
 
     pub(crate) fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {

@@ -381,8 +381,9 @@ fn refresh_device_wake_inner<D: Direction>(state: &mut DataState<D>, retry_faile
                 (port.dsp.is_running()
                     && !port.rebuild_pending
                     && !port.rebuild_required
-                    && port.setup_period != 0)
-                    .then(|| (port_idx, port.stream_identity(), D::wake_buffer_state(port)))
+                    && port.setup_period != 0
+                    && port.dsp.supports_device_wake())
+                .then(|| (port_idx, port.stream_identity(), D::wake_buffer_state(port)))
             })
         } else {
             None

@@ -86,10 +86,6 @@ pub(crate) extern "C" fn get_size<D: Direction>(
     size_of::<State<D>>()
 }
 
-fn selected_wake_enabled(force_timer: bool, enriched_available: bool) -> bool {
-    enriched_available && !force_timer
-}
-
 pub(super) unsafe fn parse_init_dict<D: Direction>(
     info: *const spa_dict,
     log: &Log,
@@ -152,6 +148,16 @@ pub(super) fn publish_static_info<D: Direction>(state: &MainState<D>) {
     });
 }
 
+fn select_wake_driver<S: backend::StreamLifecycle>(
+    force_timer: bool,
+) -> Result<Option<S::WakeDriver>, backend::WakeError> {
+    if force_timer || !S::wake_available() {
+        Ok(None)
+    } else {
+        S::new_wake_driver().map(Some)
+    }
+}
+
 pub(crate) unsafe extern "C" fn init<D: Direction>(
     _factory: *const spa_handle_factory,
     handle: *mut spa_handle,
@@ -212,34 +218,32 @@ pub(crate) unsafe extern "C" fn init<D: Direction>(
         return -libc::EINVAL;
     };
 
-    let use_selected_wake = selected_wake_enabled(force_timer, D::Device::wake_available());
-    let wake_driver = if use_selected_wake {
-        match D::Device::new_wake_driver() {
-            Ok(queue) => {
-                crate::debug!(
-                    log,
-                    "{}",
-                    D::Device::wake_diagnostic(backend::WakeDiagnostic::Selected)
-                );
-                Some(queue)
-            }
-            Err(err) => {
-                crate::warn!(
-                    log,
-                    "{}: {}; using the timer",
-                    D::Device::wake_diagnostic(backend::WakeDiagnostic::Create),
-                    err
-                );
-                None
-            }
+    let wake_driver = match select_wake_driver::<D::Device>(force_timer) {
+        Ok(Some(driver)) => {
+            crate::debug!(
+                log,
+                "{}",
+                D::Device::wake_diagnostic(backend::WakeDiagnostic::Selected)
+            );
+            Some(driver)
         }
-    } else {
-        if force_timer
-            && let Some(key) = <BackendOf<D> as backend::Backend>::NodeInit::force_timer_key()
-        {
-            crate::debug!(log, "{}: timer wakeups selected by {}", stream_path, key);
+        Ok(None) => {
+            if force_timer
+                && let Some(key) = <BackendOf<D> as backend::Backend>::NodeInit::force_timer_key()
+            {
+                crate::debug!(log, "{}: timer wakeups selected by {}", stream_path, key);
+            }
+            None
         }
-        None
+        Err(err) => {
+            crate::warn!(
+                log,
+                "{}: {}; using the timer",
+                D::Device::wake_diagnostic(backend::WakeDiagnostic::Create),
+                err
+            );
+            None
+        }
     };
     let timer_fd = if wake_driver.is_none() {
         match data_system.timerfd_create(
@@ -482,8 +486,8 @@ pub(crate) unsafe extern "C" fn enum_interface_info(
 #[cfg(test)]
 mod tests {
     use super::super::sink::SinkDir;
-    use super::{parse_init_dict, selected_wake_enabled};
-    use crate::backend::fake::{FakeBackend, FakeNodeInit};
+    use super::{parse_init_dict, select_wake_driver};
+    use crate::backend::fake::{FakeBackend, FakeNodeInit, FakeStream};
     use crate::backend::{InitItemResult, NodeInit as _};
     use crate::spa::{Dictionary, Log};
 
@@ -492,19 +496,30 @@ mod tests {
     }
 
     #[test]
-    fn force_timer_disables_enriched_device_wake_selection() {
-        assert!(selected_wake_enabled(false, true));
-        assert!(!selected_wake_enabled(true, true));
-        assert!(!selected_wake_enabled(false, false));
-        assert!(!selected_wake_enabled(true, false));
-
-        for value in ["1", "true", "TRUE", "yes", "on"] {
+    fn force_timer_overrides_the_available_fake_wake_driver() {
+        let selected = |init: FakeNodeInit| {
+            select_wake_driver::<FakeStream>(init.into_values().force_timer)
+                .unwrap()
+                .is_some()
+        };
+        assert!(selected(FakeNodeInit::new(true)));
+        for (value, expect_driver) in [
+            ("false", true),
+            ("0", true),
+            ("off", true),
+            ("no", true),
+            ("true", false),
+            ("TRUE", false),
+            ("1", false),
+            ("on", false),
+            ("yes", false),
+        ] {
             let mut init = FakeNodeInit::new(true);
             assert_eq!(
                 init.parse(force_timer_key(), value),
                 InitItemResult::Handled
             );
-            assert!(init.into_values().force_timer, "{value}");
+            assert_eq!(selected(init), expect_driver, "{value}");
         }
     }
 

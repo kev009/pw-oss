@@ -748,6 +748,11 @@ pub trait StreamLifecycle {
         stream: StreamIdentity,
         buffer: WakeBufferState,
     ) -> Result<(), WakeError>;
+    /// Whether this open stream can supply device wake events. Called on the data loop.
+    fn supports_device_wake(&self) -> bool {
+        true
+    }
+    /// Whether a node can create the backend's wake driver before opening a stream.
     fn wake_available() -> bool;
     fn new_wake_driver() -> Result<Self::WakeDriver, WakeError>;
     fn wake_diagnostic(kind: WakeDiagnostic) -> &'static str;

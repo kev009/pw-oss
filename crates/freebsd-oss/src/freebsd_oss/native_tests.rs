@@ -312,6 +312,41 @@ fn assert_expected_wake_mode() -> bool {
     enriched
 }
 
+struct Provider(std::process::Child);
+
+impl Provider {
+    fn start(name: &str) -> Self {
+        Self(
+            Command::new("/usr/sbin/virtual_oss")
+                .args([
+                    "-C",
+                    "2",
+                    "-c",
+                    "2",
+                    "-r",
+                    "48000",
+                    "-b",
+                    "16",
+                    "-s",
+                    "4ms",
+                    "-f",
+                    "/dev/null",
+                    "-d",
+                    name,
+                ])
+                .spawn()
+                .expect("start a null-backed Virtual OSS provider"),
+        )
+    }
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 #[ignore = "requires root, FreeBSD Virtual OSS and CUSE"]
 fn registered_virtual_oss_device_lifecycle() {
@@ -337,14 +372,6 @@ fn registered_virtual_oss_device_lifecycle() {
         return;
     }
 
-    struct Provider(std::process::Child);
-    impl Drop for Provider {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let name = format!("dsp.pwtest{}", std::process::id());
     let mut monitor = HotplugMonitor::open().unwrap();
     let mut catalog = DeviceCatalog::scan().unwrap();
@@ -364,27 +391,7 @@ fn registered_virtual_oss_device_lifecycle() {
     assert!(!early_catalog.has_user_device(&name));
 
     let before_registration = super::devices::sndstat_snapshot().unwrap();
-    let provider = Provider(
-        Command::new("/usr/sbin/virtual_oss")
-            .args([
-                "-C",
-                "2",
-                "-c",
-                "2",
-                "-r",
-                "48000",
-                "-b",
-                "16",
-                "-s",
-                "4ms",
-                "-f",
-                "/dev/null",
-                "-d",
-                &name,
-            ])
-            .spawn()
-            .expect("start a null-backed Virtual OSS provider"),
-    );
+    let provider = Provider::start(&name);
     let added = |changes: &[CatalogChange]| {
         changes.iter().any(|change|
         matches!(change, CatalogChange::Added { snapshot, .. } if snapshot.properties.iter().any(|(key, value)| key == USER_DEVICE && value == &name)))
@@ -457,6 +464,88 @@ fn registered_virtual_oss_device_lifecycle() {
             changes.iter().any(|change| matches!(change, CatalogChange::Removed { object_id, .. } if *object_id == group.object_id))
         },
     );
+}
+
+#[test]
+#[ignore = "requires snd_dummy, root, FreeBSD Virtual OSS and CUSE"]
+fn static_wake_follows_the_open_descriptor() {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    // Use a private alias so changing its target cannot affect the host's /dev/dsp.
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("pw-oss-wake-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let dir = TestDir(dir);
+    let alias = dir.0.join("dsp");
+    let path = alias.to_str().unwrap();
+    let enriched = assert_expected_wake_mode();
+    spa_host::assert_static_wake_driver(path, !enriched);
+
+    let log = Log::test_null();
+    let mut capture = Dsp::new(path);
+    let mut playback = DspWriter::new(path);
+    assert!(capture.open(&log).is_err());
+    assert!(playback.open(&log).is_err());
+    let name = format!("dsp.pwwake{}", std::process::id());
+    let _provider = Provider::start(&name);
+    wait_until(Duration::from_secs(10), || {
+        super::user_device::UserDevice::lookup(&name)
+    })
+    .expect("Virtual OSS must register its test DSP");
+
+    let retarget = |target: &str| {
+        let next = dir.0.join("next");
+        symlink(target, &next).unwrap();
+        fs::rename(next, &alias).unwrap();
+    };
+    retarget("/dev/dsp.dummy");
+    let config = default_config();
+    let mut wake = OssWakeDriver::new().unwrap();
+    let cuse_path = format!("/dev/{name}");
+    for (generation, next_target, expect_device) in [
+        (1, cuse_path.as_str(), enriched),
+        (2, "/dev/dsp.dummy", false),
+        (3, cuse_path.as_str(), enriched),
+    ] {
+        configure_capture(&mut capture, &config, &OssNodeProperties::new(false), &log).unwrap();
+        configure_playback(&mut playback, &config, &log).unwrap();
+        // The registration must follow the held fd even after a path takeover.
+        retarget(next_target);
+        assert_eq!(capture.supports_device_wake(), expect_device);
+        assert_eq!(playback.supports_device_wake(), expect_device);
+        let stream = StreamIdentity::new(StreamToken::for_port(0), generation);
+        let buffer = WakeBufferState {
+            frame_stride: config.stride,
+            ..Default::default()
+        };
+        assert_eq!(
+            capture.register_wake(&mut wake, stream, buffer).is_ok(),
+            expect_device
+        );
+        wake.unregister_stream().unwrap();
+        assert_eq!(
+            playback.register_wake(&mut wake, stream, buffer).is_ok(),
+            expect_device
+        );
+        if !expect_device {
+            wake.arm_timer(1_000_000).unwrap();
+            assert_eq!(
+                wait_for_event(&wake, Duration::from_secs(2)),
+                WakeEvent::Timer
+            );
+        }
+        wake.unregister_stream().unwrap();
+        capture.close();
+        playback.close();
+        assert!(!capture.supports_device_wake());
+        assert!(!playback.supports_device_wake());
+    }
 }
 
 #[test]
@@ -676,7 +765,7 @@ fn native_snd_dummy_bitperfect_policy_and_exclusive_open() {
         playback_caps
     );
     let mut playback_contender = DspWriter::new(&path);
-    assert_eq!(playback_contender.open(), Err(Errno::EBUSY));
+    assert_eq!(playback_contender.open(&log), Err(Errno::EBUSY));
     let diagnostic = open_failure_diagnostic(&path, true, Errno::EBUSY)
         .expect("exclusive playback must produce a busy diagnostic");
     assert!(diagnostic.contains("playback channel is busy"));
@@ -697,7 +786,7 @@ fn native_snd_dummy_bitperfect_policy_and_exclusive_open() {
         capture_caps
     );
     let mut capture_contender = Dsp::new(&path);
-    assert_eq!(capture_contender.open(), Err(Errno::EBUSY));
+    assert_eq!(capture_contender.open(&log), Err(Errno::EBUSY));
     let diagnostic = open_failure_diagnostic(&path, false, Errno::EBUSY)
         .expect("exclusive capture must produce a busy diagnostic");
     assert!(diagnostic.contains("capture channel is busy"));

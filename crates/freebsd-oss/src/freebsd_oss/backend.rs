@@ -316,7 +316,7 @@ pub(crate) fn configure_capture(
         );
         return Err(-libc::EINVAL);
     };
-    if let Err(err) = stream.open() {
+    if let Err(err) = stream.open(log) {
         crate::warn!(log, "dsp open: {}", err);
         if let Some(diagnostic) = super::devices::open_failure_diagnostic(stream.path(), false, err)
         {
@@ -371,7 +371,7 @@ pub(crate) fn configure_playback(
         );
         return Err(-libc::EINVAL);
     };
-    if let Err(err) = stream.open() {
+    if let Err(err) = stream.open(log) {
         crate::warn!(log, "{}: open: {}", stream.path(), err);
         if let Some(diagnostic) = super::devices::open_failure_diagnostic(stream.path(), true, err)
         {
@@ -441,6 +441,9 @@ impl StreamLifecycle for Dsp {
     ) -> Result<(), WakeError> {
         Self::register_wake(self, driver, stream, buffer)
     }
+    fn supports_device_wake(&self) -> bool {
+        self.supports_device_wake()
+    }
     fn wake_available() -> bool {
         super::enriched_sound_kqueue_available()
     }
@@ -480,6 +483,9 @@ impl StreamLifecycle for DspWriter {
         buffer: WakeBufferState,
     ) -> Result<(), WakeError> {
         Self::register_wake(self, driver, stream, buffer)
+    }
+    fn supports_device_wake(&self) -> bool {
+        self.supports_device_wake()
     }
     fn wake_available() -> bool {
         super::enriched_sound_kqueue_available()

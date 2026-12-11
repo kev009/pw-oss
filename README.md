@@ -17,6 +17,10 @@ registered formats, rates and channel counts for each direction. Playback
 requires write access to the device and capture requires read access. A
 write-only desktop user sees just `dsp.bose.play`. These nodes use software
 volume and have lower automatic selection priority than physical OSS devices.
+On each stream open, the backend checks which device the descriptor belongs
+to. Userspace DSPs use timer wakeups. On supported kernels, PCM devices can
+use enriched kqueue events even when a static node opens the device later
+or reaches it through an alias such as `/dev/dsp`.
 
 The monitor checks registrations at startup, on relevant devd events and
 when it reconnects to devd. If a named DSP appears before its provider

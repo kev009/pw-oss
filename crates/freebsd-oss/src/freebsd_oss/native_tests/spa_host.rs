@@ -122,16 +122,15 @@ unsafe extern "C" fn system_clock_gettime(
     unsafe { libc::clock_gettime(clock_id, value.cast()) }
 }
 
-// The smoke test forces timer mode but advances the graph by calling process()
-// directly; it never dispatches this source. A kqueue supplies a valid owned
+// The test host advances the graph by calling process() directly.
+// It never dispatches this timer source. A kqueue supplies a valid owned
 // descriptor, while arm/read are deliberately inert rather than a timerfd
 // emulation. Real timer behavior is covered by the native wake-driver tests.
-unsafe extern "C" fn timerfd_create(
-    _object: *mut c_void,
-    _clock_id: c_int,
-    _flags: c_int,
-) -> c_int {
-    unsafe { libc::kqueue() }
+unsafe extern "C" fn timerfd_create(object: *mut c_void, _clock_id: c_int, _flags: c_int) -> c_int {
+    unsafe {
+        object.cast::<bool>().write(true);
+        libc::kqueue()
+    }
 }
 
 unsafe extern "C" fn timerfd_settime(
@@ -163,6 +162,7 @@ unsafe extern "C" fn timerfd_read(
 }
 
 struct TestSystem {
+    timer_created: Box<bool>,
     _methods: Box<spa_system_methods>,
     interface: Box<spa_system>,
 }
@@ -176,17 +176,19 @@ impl TestSystem {
         methods.timerfd_create = Some(timerfd_create);
         methods.timerfd_settime = Some(timerfd_settime);
         methods.timerfd_read = Some(timerfd_read);
+        let mut timer_created = Box::new(false);
         let interface = Box::new(spa_system {
             iface: spa_interface {
                 type_: SPA_TYPE_INTERFACE_DataSystem.as_ptr().cast(),
                 version: SPA_VERSION_SYSTEM,
                 cb: spa_callbacks {
                     funcs: std::ptr::from_ref(methods.as_ref()).cast(),
-                    data: std::ptr::null_mut(),
+                    data: (&raw mut *timer_created).cast(),
                 },
             },
         });
         Self {
+            timer_created,
             _methods: methods,
             interface,
         }
@@ -480,9 +482,9 @@ pub(super) fn run_sink_smoke(path: &str) {
     run_sink_smoke_at(path, 48_000);
 }
 
-pub(super) fn run_sink_smoke_at(path: &str, rate: u32) {
+fn node_factory(requested: &CStr) -> NonNull<spa_handle_factory> {
     let mut index = 0;
-    let mut sink_factory = None;
+    let mut found = None;
     let mut names = Vec::new();
     loop {
         let mut factory = std::ptr::null();
@@ -495,8 +497,8 @@ pub(super) fn run_sink_smoke_at(path: &str, rate: u32) {
             .expect("successful enumeration must provide a non-null factory");
         let name = unsafe { CStr::from_ptr((*factory.as_ptr()).name) };
         names.push(name.to_string_lossy().into_owned());
-        if name == c"freebsd-oss.sink" {
-            sink_factory = Some(factory);
+        if name == requested {
+            found = Some(factory);
         }
     }
     assert_eq!(
@@ -508,8 +510,32 @@ pub(super) fn run_sink_smoke_at(path: &str, rate: u32) {
             "freebsd-oss.source",
         ]
     );
-    let sink_factory = sink_factory.expect("factory enumeration omitted freebsd-oss.sink");
+    found.expect("factory enumeration omitted the requested node factory")
+}
 
+pub(super) fn assert_static_wake_driver(path: &str, expect_spa_timer: bool) {
+    let path = CString::new(path).unwrap();
+    let item = spa_dict_item {
+        key: c"api.freebsd-oss.dsp-path".as_ptr(),
+        value: path.as_ptr(),
+    };
+    let info = spa_dict {
+        flags: 0,
+        n_items: 1,
+        items: &raw const item,
+    };
+    for name in [c"freebsd-oss.sink", c"freebsd-oss.source"] {
+        let mut host = TestHost::new();
+        let _handle = unsafe { FactoryHandle::new(node_factory(name), &info, &host.support()) };
+        assert_eq!(
+            *host.system.timer_created, expect_spa_timer,
+            "{name:?} on {path:?}"
+        );
+    }
+}
+
+pub(super) fn run_sink_smoke_at(path: &str, rate: u32) {
+    let sink_factory = node_factory(c"freebsd-oss.sink");
     let path = CString::new(path).expect("the device path cannot contain NUL");
     let items = [
         spa_dict_item {
@@ -529,6 +555,10 @@ pub(super) fn run_sink_smoke_at(path: &str, rate: u32) {
     let mut host = TestHost::new();
     let support = host.support();
     let mut handle = unsafe { FactoryHandle::new(sink_factory, &info, &support) };
+    assert!(
+        *host.system.timer_created,
+        "force-timer must select the SPA timer"
+    );
     let node = unsafe { handle.node() };
     let methods = unsafe { (*node.as_ptr()).iface.cb.funcs.cast::<spa_node_methods>() };
     let object = unsafe { (*node.as_ptr()).iface.cb.data };
@@ -649,7 +679,7 @@ pub(super) fn run_sink_smoke_at(path: &str, rate: u32) {
             .expect("the test device path must be UTF-8"),
     );
     contender
-        .open()
+        .open(&crate::spa::Log::test_null())
         .expect("SPA Suspend must release the playback descriptor");
     contender.close();
     assert_eq!(
