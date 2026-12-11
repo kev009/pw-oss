@@ -313,10 +313,29 @@ fn assert_expected_wake_mode() -> bool {
 }
 
 #[test]
-#[ignore = "requires FreeBSD Virtual OSS and permission to create a CUSE device"]
+#[ignore = "requires root, FreeBSD Virtual OSS and CUSE"]
 fn registered_virtual_oss_device_lifecycle() {
     use super::identity::{OssDeviceInit, USER_DEVICE};
     use crate::backend::{DeviceInit, StreamDirection};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const WRITE_ONLY_DSP: &str = "PW_OSS_TEST_WRITE_ONLY_DSP";
+    if let Some(name) = std::env::var_os(WRITE_ONLY_DSP) {
+        // This child alone changes credentials. Keep real uid 0 so using
+        // access(2) in place of an effective-credential check fails the test.
+        let gid = std::fs::metadata("/dev/sndstat").unwrap().gid();
+        assert_eq!(unsafe { libc::setgroups(0, std::ptr::null()) }, 0);
+        assert_eq!(unsafe { libc::setegid(gid) }, 0);
+        assert_eq!(unsafe { libc::seteuid(65534) }, 0);
+        let mut init = OssDeviceInit::default();
+        init.parse(USER_DEVICE, name.to_str().unwrap());
+        let snapshot = init.snapshot().expect("write-only DSP must be visible");
+        let [sink] = snapshot.endpoints.as_slice() else {
+            panic!("expected playback alone, got {:?}", snapshot.endpoints);
+        };
+        assert_eq!(sink.direction, StreamDirection::Playback);
+        return;
+    }
 
     struct Provider(std::process::Child);
     impl Drop for Provider {
@@ -391,6 +410,19 @@ fn registered_virtual_oss_device_lifecycle() {
     let applied = configure_playback(&mut stream, &config, &Log::test_null()).unwrap();
     assert_eq!(applied.actual_config, config);
     drop(stream);
+
+    // Reproduce the desktop report on a real duplex registration.
+    std::fs::set_permissions(&sink.locator.value, std::fs::Permissions::from_mode(0o622)).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "freebsd_oss::native_tests::registered_virtual_oss_device_lifecycle",
+        ])
+        .env(WRITE_ONLY_DSP, &name)
+        .status()
+        .unwrap();
+    assert!(status.success(), "unprivileged discovery failed: {status}");
 
     drop(provider);
     wait_until(Duration::from_secs(10), || {
