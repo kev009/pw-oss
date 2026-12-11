@@ -363,6 +363,7 @@ fn registered_virtual_oss_device_lifecycle() {
     );
     assert!(!early_catalog.has_user_device(&name));
 
+    let before_registration = super::devices::sndstat_snapshot().unwrap();
     let provider = Provider(
         Command::new("/usr/sbin/virtual_oss")
             .args([
@@ -418,6 +419,14 @@ fn registered_virtual_oss_device_lifecycle() {
         .find(|ep| ep.direction == StreamDirection::Playback)
         .unwrap();
     assert_eq!(sink.locator.value, format!("/dev/{name}"));
+    // The cdev is live and can be opened, but this inventory predates its
+    // registration. Capability discovery must defer in both directions.
+    for playback in [false, true] {
+        assert!(
+            super::devices::probe_named_caps(&sink.locator.value, playback, &before_registration)
+                .is_none()
+        );
+    }
     let caps = probe_caps(&sink.locator.value, true).unwrap();
     assert!(caps.admits(SPA_AUDIO_FORMAT_S16_LE, 2, None, 48_000));
     let config = default_config();
@@ -482,6 +491,7 @@ fn native_snd_dummy_kernel_pcm_lifecycle() {
 
     for playback in [false, true] {
         let caps = probe_caps(&path, playback).expect("snd_dummy capabilities must probe");
+        assert_eq!(probe_caps("/dev/dsp.dummy", playback).as_ref(), Some(&caps));
         assert!(caps.admits(
             SPA_AUDIO_FORMAT_S16_LE,
             2,

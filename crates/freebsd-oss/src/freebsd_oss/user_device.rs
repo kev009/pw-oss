@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
 use super::identity::DEVICE_API;
-use super::sys::NvRef;
+use super::sys::{NvList, NvRef};
 use crate::backend::{
     ConfigurationFlags, ConversionPath, DeviceSnapshot, EndpointKey, EndpointSnapshot, RateSet,
     StreamCaps, StreamConfiguration, StreamDirection, StreamLocator,
@@ -21,20 +21,14 @@ pub(super) fn is_named_dsp(name: &str) -> bool {
     })
 }
 
-fn named_device(name: &str) -> Option<(File, u64)> {
-    // O_PATH pins the devfs entry for identity and access checks without
-    // opening a streaming descriptor or calling into the CUSE provider.
-    let node = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(format!("/dev/{name}"))
-        .ok()?;
-    let metadata = node.metadata().ok()?;
+pub(super) fn canonical_device_name(path: &str) -> Option<String> {
+    device_name(&std::fs::metadata(path).ok()?)
+}
+
+fn device_name(metadata: &std::fs::Metadata) -> Option<String> {
     if !metadata.file_type().is_char_device() {
         return None;
     }
-    // devfs can also expose aliases for a cdev. Only the canonical name
-    // may be registered, so a user entry cannot shadow a kernel PCM node.
     let mut canonical = [0; libc::NAME_MAX as usize + 1];
     let ptr = unsafe {
         libc::devname_r(
@@ -44,7 +38,27 @@ fn named_device(name: &str) -> Option<(File, u64)> {
             canonical.len() as i32,
         )
     };
-    if ptr.is_null() || unsafe { CStr::from_ptr(ptr) }.to_bytes() != name.as_bytes() {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+fn named_device(name: &str) -> Option<(File, u64)> {
+    // O_PATH pins the devfs entry for identity and access checks without
+    // opening a streaming descriptor or calling into the CUSE provider.
+    let node = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(format!("/dev/{name}"))
+        .ok()?;
+    let metadata = node.metadata().ok()?;
+    // devfs can also expose aliases for a cdev. Only the canonical name
+    // may be registered, so a user entry cannot shadow a kernel PCM node.
+    if device_name(&metadata)?.as_str() != name {
         return None;
     }
     Some((node, metadata.rdev()))
@@ -152,7 +166,11 @@ impl UserDevice {
     }
 
     pub(super) fn lookup(name: &str) -> Option<Self> {
-        super::devices::sndstat_snapshot()?
+        Self::find(&super::devices::sndstat_snapshot()?, name)
+    }
+
+    pub(super) fn find(snapshot: &NvList, name: &str) -> Option<Self> {
+        snapshot
             .root()
             .nvlist_array(c"dsps")
             .into_iter()

@@ -75,7 +75,10 @@ pub(super) fn snd_dummy_unit() -> Option<u32> {
 }
 
 pub(crate) fn sndstat_dsp_info(devnode: &str, play: bool) -> Option<SndstatDspInfo> {
-    let nvl = sndstat_snapshot()?;
+    kernel_dsp_info(&sndstat_snapshot()?, devnode, play)
+}
+
+fn kernel_dsp_info(nvl: &NvList, devnode: &str, play: bool) -> Option<SndstatDspInfo> {
     let root = nvl.root();
     for dev in root.nvlist_array(c"dsps") {
         // a user-registered device (virtual_oss) may carry any devnode string;
@@ -312,14 +315,26 @@ fn exclusive_rate_fallback(nv: &SndstatDspInfo, mut rates: Vec<u32>) -> Vec<u32>
 pub(crate) fn probe_caps(path: &str, play: bool) -> Option<StreamCaps> {
     if let Some(name) = path.strip_prefix("/dev/")
         && super::user_device::is_named_dsp(name)
-        && let Some(device) = UserDevice::lookup(name)
     {
-        // A userspace provider may stall even a nonblocking open. Its sndstat
-        // registration already describes the stream formats for each direction.
-        return device.caps(play);
+        return probe_named_caps(path, play, &sndstat_snapshot()?);
     }
     let native = sndstat_dsp_info(path.trim_start_matches("/dev/"), play);
+    probe_pcm_caps(path, play, native)
+}
 
+pub(super) fn probe_named_caps(path: &str, play: bool, snapshot: &NvList) -> Option<StreamCaps> {
+    let name = super::user_device::canonical_device_name(path)?;
+    if super::user_device::is_named_dsp(&name) {
+        // A CUSE provider may stall even a nonblocking stream open. Wait for
+        // usable registration metadata, including when the cdev already exists.
+        return UserDevice::find(snapshot, &name)?.caps(play);
+    }
+    // devfs also provides dotted aliases for kernel PCM, such as dsp.dummy.
+    let native = kernel_dsp_info(snapshot, &name, play)?;
+    probe_pcm_caps(&format!("/dev/{name}"), play, Some(native))
+}
+
+fn probe_pcm_caps(path: &str, play: bool, native: Option<SndstatDspInfo>) -> Option<StreamCaps> {
     // An exclusive channel (bitperfect or vchans off) negotiates the native
     // values verbatim. Build its limits from sndstat and obtain any discrete
     // rate list through a non-PCM control descriptor.
