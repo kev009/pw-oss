@@ -4,41 +4,50 @@
 //! them pure and together makes the policy testable without opening a device
 //! and keeps numerical OSS ring policy out of the SPA node.
 
+use std::sync::LazyLock;
+
+use super::sys::SysctlReader;
 use crate::backend::{
     CaptureBufferGeometry, CaptureBufferRequest, PlaybackBufferGeometry, PlaybackBufferRequest,
 };
 
-// sys/dev/sound/pcm/channel.h. The scaled policy first appears in package
-// build jails at 15.2 and at the first unambiguous post-change 16-CURRENT
-// osreldate; build.rs selects it from the target's <sys/param.h>.
-pub(crate) const BUFFER_CAPACITY_MIN_BYTES: u32 = 131_072;
-#[cfg(freebsd_scaled_secondary_buffer)]
-pub(crate) const BUFFER_CAPACITY_MAX_BYTES: u32 = 4 * 1024 * 1024;
-#[cfg(not(freebsd_scaled_secondary_buffer))]
-pub(crate) const BUFFER_CAPACITY_MAX_BYTES: u32 = BUFFER_CAPACITY_MIN_BYTES;
-#[cfg(freebsd_scaled_secondary_buffer)]
+// sys/dev/sound/pcm/channel.h
+const FIXED_BUFFER_BYTES: u32 = 128 * 1024;
+const SCALED_BUFFER_MAX_BYTES: u32 = 4 * 1024 * 1024;
 const BUFFER_CAPACITY_TARGET_MS: u64 = 200;
 
 // Every ring request keeps at least this byte budget in both directions.
 pub(crate) const MIN_BUFFER_BYTES: u32 = 65_536;
 
-/// The kernel's per-channel soft-ring byte budget.
-#[cfg(freebsd_scaled_secondary_buffer)]
-pub(crate) fn buffer_capacity_limit(stride: u32, rate: u32) -> u32 {
-    (stride as u64)
-        .saturating_mul(rate as u64)
-        .saturating_mul(BUFFER_CAPACITY_TARGET_MS)
-        .saturating_div(1_000)
-        .clamp(
-            BUFFER_CAPACITY_MIN_BYTES as u64,
-            BUFFER_CAPACITY_MAX_BYTES as u64,
-        ) as u32
+pub(super) struct BufferLimits {
+    pub(super) max_bytes: u32,
 }
 
-/// The kernel's historical fixed per-channel soft-ring byte budget.
-#[cfg(not(freebsd_scaled_secondary_buffer))]
-pub(crate) fn buffer_capacity_limit(_stride: u32, _rate: u32) -> u32 {
-    BUFFER_CAPACITY_MIN_BYTES
+// Stream configuration reads this before the stream reaches the data loop.
+pub(super) static BUFFER_LIMITS: LazyLock<BufferLimits> = LazyLock::new(|| {
+    BufferLimits::for_osreldate(SysctlReader::new().read_u32("kern.osreldate").unwrap_or(0))
+});
+
+impl BufferLimits {
+    fn for_osreldate(version: u32) -> Self {
+        // The change landed during 1600019 and was merged during 1501501.
+        // The next osreldate on each branch unambiguously includes it.
+        let scaled = (1_501_502..1_600_000).contains(&version) || version >= 1_600_020;
+        Self {
+            max_bytes: if scaled {
+                SCALED_BUFFER_MAX_BYTES
+            } else {
+                FIXED_BUFFER_BYTES
+            },
+        }
+    }
+
+    pub(super) fn capacity(&self, stride: u32, rate: u32) -> u32 {
+        (u64::from(stride) * u64::from(rate))
+            .saturating_mul(BUFFER_CAPACITY_TARGET_MS)
+            .saturating_div(1_000)
+            .clamp(u64::from(FIXED_BUFFER_BYTES), u64::from(self.max_bytes)) as u32
+    }
 }
 
 /// Normalize the public `oss.fragment` value to a conservative kernel request.
@@ -67,10 +76,10 @@ fn graph_frames_in_device_bytes(
 }
 
 /// One graph cycle of the largest commonly negotiable quantum in device bytes.
-pub(crate) fn max_buffer_period_bytes(stride: u32, device_rate: u32, graph_rate: u32) -> u32 {
+fn max_buffer_period_bytes(stride: u32, device_rate: u32, graph_rate: u32, capacity: u32) -> u32 {
     let stride = stride.max(1);
     let default_max = graph_frames_in_device_bytes(2_048, device_rate, graph_rate, stride);
-    let cap_frames = buffer_capacity_limit(stride, device_rate) / stride / 4;
+    let cap_frames = capacity / stride / 4;
     default_max.min(cap_frames.saturating_mul(stride))
 }
 
@@ -81,9 +90,9 @@ pub(crate) fn max_buffer_period_bytes(stride: u32, device_rate: u32, graph_rate:
 /// cannot retain both quanta plus its delay target. The 44.1 kHz comparison
 /// publishes a conservative time-domain cap before that geometry becomes
 /// structurally unsafe.
-pub(crate) fn advertised_quantum_cap_frames(stride: u32, rate: u32) -> Option<u32> {
+pub(super) fn advertised_quantum_cap_frames(stride: u32, rate: u32, capacity: u32) -> Option<u32> {
     let stride = stride.max(1);
-    let frames = buffer_capacity_limit(stride, rate) / stride / 4;
+    let frames = capacity / stride / 4;
     if rate == 0 || frames as u64 * 44_100 >= 2_048 * rate as u64 {
         return None;
     }
@@ -121,12 +130,10 @@ pub(crate) fn playback_buffer_required(
 /// graph-quantum changes retune without resizing the kernel ring, while the
 /// applied fill target below controls queued audio. The kernel cap always wins
 /// over the preferred minimum.
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn playback_buffer_request(
+fn playback_buffer_request(
     period: u32,
     max_period: u32,
-    stride: u32,
-    rate: u32,
+    capacity_limit: u32,
     fragment: u32,
     hardware_chunk: u32,
     write_max: u32,
@@ -148,7 +155,7 @@ pub(crate) fn playback_buffer_request(
     )
     .max(stable)
     .max(MIN_BUFFER_BYTES)
-    .min(buffer_capacity_limit(stride, rate))
+    .min(capacity_limit)
 }
 
 /// Playback fill target derived from the buffer grant and write headroom.
@@ -199,12 +206,12 @@ pub(crate) fn capture_fill_targets(period: u32, blocksize: u32, ring: u32) -> (u
 }
 
 /// Capture ring request, large enough for four current or maximum periods.
-pub(crate) fn capture_buffer_request(period: u32, max_period: u32, stride: u32, rate: u32) -> u32 {
+fn capture_buffer_request(period: u32, max_period: u32, capacity_limit: u32) -> u32 {
     period
         .saturating_mul(4)
         .max(max_period.saturating_mul(4))
         .max(MIN_BUFFER_BYTES)
-        .min(buffer_capacity_limit(stride, rate))
+        .min(capacity_limit)
 }
 
 pub(crate) fn capture_buffer_required(period: u32, blocksize: u32) -> u32 {
@@ -220,20 +227,20 @@ pub(crate) fn capture_buffer_plan(
     request: CaptureBufferRequest,
     fragment_bytes: u32,
 ) -> (u32, u32) {
-    let max_period =
-        max_buffer_period_bytes(request.stride, request.device_rate, request.graph_rate);
+    let limit = BUFFER_LIMITS.capacity(request.stride, request.device_rate);
+    let max_period = max_buffer_period_bytes(
+        request.stride,
+        request.device_rate,
+        request.graph_rate,
+        limit,
+    );
     let fragment_cap = request.period_bytes.max(1_024).isolate_highest_one();
     let fragment = if fragment_bytes == 0 {
         1_024
     } else {
         fragment_bytes.min(fragment_cap)
     };
-    let capacity = capture_buffer_request(
-        request.period_bytes,
-        max_period,
-        request.stride,
-        request.device_rate,
-    );
+    let capacity = capture_buffer_request(request.period_bytes, max_period, limit);
     (fragment, capacity)
 }
 
@@ -279,13 +286,17 @@ pub(crate) fn playback_buffer_plan(
     let hardware_quantum =
         delivery_quantum_bytes(delivery_quantum_ns, request.device_rate, request.stride);
     let write_max = request.period_bytes.max(request.maximum_write_bytes);
-    let max_period =
-        max_buffer_period_bytes(request.stride, request.device_rate, request.graph_rate);
+    let limit = BUFFER_LIMITS.capacity(request.stride, request.device_rate);
+    let max_period = max_buffer_period_bytes(
+        request.stride,
+        request.device_rate,
+        request.graph_rate,
+        limit,
+    );
     let capacity = playback_buffer_request(
         request.period_bytes,
         max_period,
-        request.stride,
-        request.device_rate,
+        limit,
         fragment_bytes,
         hardware_quantum,
         write_max,
@@ -376,51 +387,65 @@ mod tests {
 
     #[test]
     fn maximum_period_respects_rate_scaling_and_ring_capacity() {
-        assert_eq!(max_buffer_period_bytes(8, 48_000, 48_000), 16_384);
-        assert_eq!(max_buffer_period_bytes(8, 96_000, 48_000), 32_768);
-        #[cfg(not(freebsd_scaled_secondary_buffer))]
-        assert_eq!(max_buffer_period_bytes(40, 48_000, 48_000), 819 * 40);
-        #[cfg(freebsd_scaled_secondary_buffer)]
-        assert_eq!(max_buffer_period_bytes(40, 48_000, 48_000), 2_048 * 40);
-        assert_eq!(max_buffer_period_bytes(8, 48_000, 0), 16_384);
+        assert_eq!(
+            max_buffer_period_bytes(8, 48_000, 48_000, FIXED_BUFFER_BYTES),
+            16_384
+        );
+        assert_eq!(
+            max_buffer_period_bytes(8, 96_000, 48_000, FIXED_BUFFER_BYTES),
+            32_768
+        );
+        assert_eq!(
+            max_buffer_period_bytes(40, 48_000, 48_000, FIXED_BUFFER_BYTES),
+            819 * 40
+        );
+        assert_eq!(
+            max_buffer_period_bytes(40, 48_000, 48_000, 384_000),
+            2_048 * 40
+        );
+        assert_eq!(
+            max_buffer_period_bytes(8, 48_000, 0, FIXED_BUFFER_BYTES),
+            16_384
+        );
     }
 
     #[test]
     fn advertised_quantum_cap_is_time_based() {
-        assert_eq!(advertised_quantum_cap_frames(8, 48_000), None);
-        #[cfg(not(freebsd_scaled_secondary_buffer))]
+        assert_eq!(
+            advertised_quantum_cap_frames(8, 48_000, FIXED_BUFFER_BYTES),
+            None
+        );
+        for (stride, rate, fixed_cap) in
+            [(8, 192_000, 4_096), (8, 96_000, 4_096), (40, 48_000, 819)]
         {
-            assert_eq!(advertised_quantum_cap_frames(8, 192_000), Some(4_096));
-            assert_eq!(advertised_quantum_cap_frames(8, 96_000), Some(4_096));
-            assert_eq!(advertised_quantum_cap_frames(40, 48_000), Some(819));
+            assert_eq!(
+                advertised_quantum_cap_frames(stride, rate, FIXED_BUFFER_BYTES),
+                Some(fixed_cap)
+            );
+            let scaled_capacity = BufferLimits::for_osreldate(1_502_000).capacity(stride, rate);
+            assert_eq!(
+                advertised_quantum_cap_frames(stride, rate, scaled_capacity),
+                None
+            );
         }
-        #[cfg(freebsd_scaled_secondary_buffer)]
-        {
-            assert_eq!(advertised_quantum_cap_frames(8, 192_000), None);
-            assert_eq!(advertised_quantum_cap_frames(8, 96_000), None);
-            assert_eq!(advertised_quantum_cap_frames(40, 48_000), None);
-        }
-        assert_eq!(advertised_quantum_cap_frames(8, 44_100), None);
+        assert_eq!(
+            advertised_quantum_cap_frames(8, 44_100, FIXED_BUFFER_BYTES),
+            None
+        );
     }
 
     #[test]
-    fn buffer_capacity_matches_the_build_jail_policy() {
-        assert_eq!(buffer_capacity_limit(8, 48_000), BUFFER_CAPACITY_MIN_BYTES);
-        #[cfg(not(freebsd_scaled_secondary_buffer))]
-        {
-            assert_eq!(buffer_capacity_limit(40, 48_000), BUFFER_CAPACITY_MIN_BYTES);
-            assert_eq!(
-                buffer_capacity_limit(u32::MAX, u32::MAX),
-                BUFFER_CAPACITY_MIN_BYTES
-            );
+    fn buffer_capacity_follows_the_running_kernel() {
+        for version in [0, 1_405_000, 1_501_501, 1_600_000, 1_600_019] {
+            let limits = BufferLimits::for_osreldate(version);
+            assert_eq!(limits.capacity(40, 48_000), FIXED_BUFFER_BYTES);
+            assert_eq!(limits.capacity(u32::MAX, u32::MAX), FIXED_BUFFER_BYTES);
         }
-        #[cfg(freebsd_scaled_secondary_buffer)]
-        {
-            assert_eq!(buffer_capacity_limit(40, 48_000), 384_000);
-            assert_eq!(
-                buffer_capacity_limit(u32::MAX, u32::MAX),
-                BUFFER_CAPACITY_MAX_BYTES
-            );
+        for version in [1_501_502, 1_502_000, 1_599_999, 1_600_020] {
+            let limits = BufferLimits::for_osreldate(version);
+            assert_eq!(limits.capacity(8, 48_000), FIXED_BUFFER_BYTES);
+            assert_eq!(limits.capacity(40, 48_000), 384_000);
+            assert_eq!(limits.capacity(u32::MAX, u32::MAX), SCALED_BUFFER_MAX_BYTES);
         }
     }
 
@@ -437,7 +462,8 @@ mod tests {
 
     #[test]
     fn playback_buffer_request_covers_the_largest_negotiable_quantum() {
-        let request = playback_buffer_request(4_096, 16_384, 8, 48_000, 0, 2_048, 4_096, 4);
+        let request =
+            playback_buffer_request(4_096, 16_384, FIXED_BUFFER_BYTES, 0, 2_048, 4_096, 4);
         assert!(
             request
                 >= playback_buffer_required(
@@ -447,8 +473,8 @@ mod tests {
                     16_384,
                 )
         );
-        assert!(request >= MIN_BUFFER_BYTES.min(buffer_capacity_limit(8, 48_000)));
-        assert!(request <= buffer_capacity_limit(8, 48_000));
+        assert!(request >= MIN_BUFFER_BYTES);
+        assert!(request <= FIXED_BUFFER_BYTES);
     }
 
     #[test]
@@ -500,15 +526,18 @@ mod tests {
 
     #[test]
     fn capture_buffer_request_floors_and_caps() {
-        assert_eq!(capture_buffer_request(1_024, 16_384, 8, 48_000), 16_384 * 4);
         assert_eq!(
-            capture_buffer_request(32_768, 16_384, 8, 48_000),
+            capture_buffer_request(1_024, 16_384, FIXED_BUFFER_BYTES),
+            16_384 * 4
+        );
+        assert_eq!(
+            capture_buffer_request(32_768, 16_384, FIXED_BUFFER_BYTES),
             32_768 * 4
         );
-        assert!(capture_buffer_request(64, 64, 8, 48_000) >= MIN_BUFFER_BYTES);
+        assert!(capture_buffer_request(64, 64, FIXED_BUFFER_BYTES) >= MIN_BUFFER_BYTES);
         assert_eq!(
-            capture_buffer_request(65_536, 65_536, 8, 48_000),
-            buffer_capacity_limit(8, 48_000)
+            capture_buffer_request(65_536, 65_536, FIXED_BUFFER_BYTES),
+            FIXED_BUFFER_BYTES
         );
     }
 
