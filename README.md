@@ -29,6 +29,21 @@ checks. A later registration is picked up on the next inventory refresh.
 A provider that keeps its DSP registered while reconnecting to a backing
 device keeps its PipeWire node as well.
 
+Virtual OSS may register a capture endpoint even when its Bluetooth headset
+only provides playback. To hide that input, match its node name in a
+WirePlumber configuration fragment.
+
+```
+monitor.oss.rules = [
+  {
+    matches = [ { node.name = "dsp.bose.rec" } ]
+    actions = { update-props = { node.disabled = true } }
+  }
+]
+```
+
+Replace `dsp.bose` with your configured DSP name.
+
 ## Bitperfect / exclusive devices
 
 Devices in bitperfect mode (`sysctl dev.pcm.X.bitperfect=1`, usually together

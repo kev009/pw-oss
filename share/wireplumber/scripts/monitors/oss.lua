@@ -1,3 +1,4 @@
+local cutils = require("common-utils")
 log = Log.open_topic("s-monitors")
 
 rules = Conf.get_section_as_json("monitor.oss.rules", Json.Array {})
@@ -15,6 +16,11 @@ function createNode(parent, id, obj_type, factory, properties)
   -- apply properties from monitor.oss.rules in the JSON .conf files
   -- (e.g. matching node.name to set oss.delay per device)
   properties = JsonUtils.match_rules_update_properties(rules, properties)
+
+  if cutils.parseBool(properties["node.disabled"]) then
+    log:notice("OSS node " .. properties["node.name"] .. " disabled")
+    return
+  end
 
   local node = Node("adapter", properties)
   node:activate(Feature.Proxy.BOUND | Feature.PipewireObject.PARAM_FORMAT | Feature.PipewireObject.PARAM_PORT_CONFIG)
