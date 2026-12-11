@@ -12,10 +12,11 @@ No other operating systems are supported.
 ## Userspace OSS devices
 
 The monitor discovers named character devices such as `/dev/dsp.bose` when
-their provider registers them with `sndstat(4)`. For each direction with
-registered formats, rates and channel counts it creates a node, for example
-`dsp.bose.play`. These nodes use software volume and have lower automatic
-selection priority than physical OSS devices.
+their provider registers them with `sndstat(4)`. The monitor uses the
+registered formats, rates and channel counts for each direction. Playback
+requires write access to the device and capture requires read access. A
+write-only desktop user sees just `dsp.bose.play`. These nodes use software
+volume and have lower automatic selection priority than physical OSS devices.
 
 The monitor checks registrations at startup, on relevant devd events and
 when it reconnects to devd. On stock FreeBSD 15.1 a registration can arrive

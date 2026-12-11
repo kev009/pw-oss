@@ -1,7 +1,9 @@
 // sndstat registrations describe a provider's public DSP. A provider may
 // keep this device registered while it reconnects to a backing output.
 use std::ffi::CStr;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
 use super::identity::DEVICE_API;
 use super::sys::NvRef;
@@ -19,8 +21,15 @@ pub(super) fn is_named_dsp(name: &str) -> bool {
     })
 }
 
-fn device_number(name: &str) -> Option<u64> {
-    let metadata = std::fs::symlink_metadata(format!("/dev/{name}")).ok()?;
+fn named_device(name: &str) -> Option<(File, u64)> {
+    // O_PATH pins the devfs entry for identity and access checks without
+    // opening a streaming descriptor or calling into the CUSE provider.
+    let node = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(format!("/dev/{name}"))
+        .ok()?;
+    let metadata = node.metadata().ok()?;
     if !metadata.file_type().is_char_device() {
         return None;
     }
@@ -38,7 +47,7 @@ fn device_number(name: &str) -> Option<u64> {
     if ptr.is_null() || unsafe { CStr::from_ptr(ptr) }.to_bytes() != name.as_bytes() {
         return None;
     }
-    Some(metadata.rdev())
+    Some((node, metadata.rdev()))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -111,15 +120,26 @@ impl UserDevice {
         if !is_named_dsp(name) {
             return None;
         }
-        let rdev = device_number(name)?;
-        let direction = |count, info| {
+        let (node, rdev) = named_device(name)?;
+        let direction = |count, info, mode| {
             if entry.number(count)? == 0 {
+                return None;
+            }
+            let access = unsafe {
+                libc::faccessat(
+                    node.as_raw_fd(),
+                    c"".as_ptr(),
+                    mode,
+                    libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+                )
+            };
+            if access != 0 {
                 return None;
             }
             DirectionInfo::read(entry.nvlist(info)?)
         };
-        let playback = direction(c"pchan", c"info_play");
-        let capture = direction(c"rchan", c"info_rec");
+        let playback = direction(c"pchan", c"info_play", libc::W_OK);
+        let capture = direction(c"rchan", c"info_rec", libc::R_OK);
         if playback.is_none() && capture.is_none() {
             return None;
         }
