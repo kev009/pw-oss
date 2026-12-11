@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::os::fd::RawFd;
 
@@ -21,6 +22,9 @@ const FREEBSD_16_BASE_OSREL: u32 = 1_600_000;
 const ENRICHED_SOUND_KQUEUE_16_OSREL: u32 = 1_600_019;
 const TIMER_IDENT: libc::uintptr_t = 1;
 const DEVD_RETRY_TIMER_IDENT: libc::uintptr_t = 2;
+const REGISTRATION_TIMER_IDENT: libc::uintptr_t = 3;
+const REGISTRATION_RETRY_MS: i64 = 250;
+const REGISTRATION_RETRIES: u8 = 8;
 const DEVD_RETRY_MIN_MS: u32 = 1_000;
 const DEVD_RETRY_MAX_MS: u32 = 30_000;
 
@@ -348,44 +352,14 @@ fn submit_change(queue_fd: c_int, change: libc::kevent) -> Result<(), Errno> {
 enum CatalogSignal {
     Attached,
     Detached(String),
+    NamedCreate(String),
+    NamedDestroy(String),
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum CatalogRefresh {
-    Full,
-    Detached(String),
-}
-
-fn catalog_refresh(signal: Option<CatalogSignal>, reconnected: bool) -> Option<CatalogRefresh> {
-    if reconnected {
-        Some(CatalogRefresh::Full)
-    } else {
-        match signal {
-            Some(CatalogSignal::Attached) => Some(CatalogRefresh::Full),
-            Some(CatalogSignal::Detached(subject)) => Some(CatalogRefresh::Detached(subject)),
-            None => None,
-        }
-    }
-}
-
-fn merge_catalog_signal(
-    current: Option<CatalogSignal>,
-    next: Option<CatalogSignal>,
-) -> Option<CatalogSignal> {
-    match (current, next) {
-        (current, None) => current,
-        (None, next) => next,
-        (Some(CatalogSignal::Detached(a)), Some(CatalogSignal::Detached(b))) if a == b => {
-            Some(CatalogSignal::Detached(a))
-        }
-        // One targeted rescan cannot represent two different detachments.
-        // Promote the batch to a full refresh rather than lose either one.
-        (Some(CatalogSignal::Attached), _)
-        | (_, Some(CatalogSignal::Attached))
-        | (Some(CatalogSignal::Detached(_)), Some(CatalogSignal::Detached(_))) => {
-            Some(CatalogSignal::Attached)
-        }
-    }
+#[derive(Default, Debug, PartialEq)]
+struct HotplugBatch {
+    reconnected: bool,
+    registration_tick: bool,
 }
 
 fn decode_catalog_signal(line: &str) -> Option<CatalogSignal> {
@@ -394,14 +368,19 @@ fn decode_catalog_signal(line: &str) -> Option<CatalogSignal> {
         (Some("!system=SND"), Some("subsystem=SNDSTAT"), Some("type=CHANGE")) => {
             return Some(CatalogSignal::Attached);
         }
-        (Some("!system=DEVFS"), Some("subsystem=CDEV"), Some("type=CREATE" | "type=DESTROY"))
-            if fields.any(|field| {
-                field
-                    .strip_prefix("cdev=")
-                    .is_some_and(super::user_device::is_named_dsp)
-            }) =>
-        {
-            return Some(CatalogSignal::Attached);
+        (
+            Some("!system=DEVFS"),
+            Some("subsystem=CDEV"),
+            Some(kind @ ("type=CREATE" | "type=DESTROY")),
+        ) => {
+            let name = fields.find_map(|field| field.strip_prefix("cdev="))?;
+            if super::user_device::is_named_dsp(name) {
+                return Some(if kind == "type=CREATE" {
+                    CatalogSignal::NamedCreate(name.into())
+                } else {
+                    CatalogSignal::NamedDestroy(name.into())
+                });
+            }
         }
         _ => {}
     }
@@ -444,6 +423,8 @@ pub(crate) struct HotplugMonitor {
     socket: Option<DevdSocket>,
     socket_key: usize,
     retry_delay_ms: u32,
+    pending_registrations: BTreeMap<String, u8>,
+    registration_timer_armed: bool,
 }
 
 impl HotplugMonitor {
@@ -455,6 +436,8 @@ impl HotplugMonitor {
             socket: None,
             socket_key: 0,
             retry_delay_ms: DEVD_RETRY_MIN_MS,
+            pending_registrations: BTreeMap::new(),
+            registration_timer_armed: false,
         };
         let installed = match DevdSocket::open() {
             Ok(socket) => monitor.install_socket(socket).is_ok(),
@@ -473,13 +456,15 @@ impl HotplugMonitor {
     }
 
     #[cfg(test)]
-    fn test_with_socket(socket: DevdSocket) -> Self {
+    pub(super) fn test_with_socket(socket: DevdSocket) -> Self {
         let queue = LibcFd::kqueue().unwrap();
         let mut monitor = Self {
             queue,
             socket: None,
             socket_key: 0,
             retry_delay_ms: DEVD_RETRY_MIN_MS,
+            pending_registrations: BTreeMap::new(),
+            registration_timer_armed: false,
         };
         monitor.install_socket(socket).unwrap();
         monitor
@@ -507,14 +492,18 @@ impl HotplugMonitor {
 
     fn arm_retry(&mut self) -> Result<(), Errno> {
         let delay_ms = take_retry_delay(&mut self.retry_delay_ms);
+        self.arm_timer(DEVD_RETRY_TIMER_IDENT, i64::from(delay_ms))
+    }
+
+    fn arm_timer(&self, ident: libc::uintptr_t, delay_ms: i64) -> Result<(), Errno> {
         submit_change(
             self.queue.raw(),
             kevent(
-                DEVD_RETRY_TIMER_IDENT,
+                ident,
                 libc::EVFILT_TIMER,
                 libc::EV_ADD | libc::EV_ONESHOT | libc::EV_RECEIPT,
                 libc::NOTE_MSECONDS,
-                i64::from(delay_ms),
+                delay_ms,
                 0,
             ),
         )
@@ -540,7 +529,7 @@ impl HotplugMonitor {
 
     /// Drain one kqueue batch. `alive` describes the stable queue itself;
     /// losing only devd schedules a retry and deliberately remains alive.
-    fn read_event(&mut self, mut apply: impl FnMut(&str)) -> (bool, bool) {
+    fn read_event(&mut self, mut apply: impl FnMut(&str)) -> (bool, HotplugBatch) {
         let mut events = [kevent(0, 0, 0, 0, 0, 0); 4];
         let timeout = libc::timespec {
             tv_sec: 0,
@@ -556,12 +545,17 @@ impl HotplugMonitor {
                 &timeout,
             )
         };
+        let mut batch = HotplugBatch::default();
         if n < 0 {
-            return (!kevent_read_error_is_fatal(Errno::last()), false);
+            return (!kevent_read_error_is_fatal(Errno::last()), batch);
         }
 
-        let mut reconnected = false;
         for event in events.into_iter().take(n as usize) {
+            if event.filter == libc::EVFILT_TIMER && event.ident == REGISTRATION_TIMER_IDENT {
+                self.registration_timer_armed = false;
+                batch.registration_tick = true;
+                continue;
+            }
             let matches_retry_timer =
                 event.filter == libc::EVFILT_TIMER && event.ident == DEVD_RETRY_TIMER_IDENT;
             let matches_socket = self.socket.as_ref().is_some_and(|socket| {
@@ -572,17 +566,17 @@ impl HotplugMonitor {
             if event.flags & libc::EV_ERROR != 0 {
                 if matches_socket {
                     if !self.handle_socket_loss() {
-                        return (false, reconnected);
+                        return (false, batch);
                     }
                 } else if matches_retry_timer && self.arm_retry().is_err() {
-                    return (false, reconnected);
+                    return (false, batch);
                 }
                 continue;
             }
             if matches_retry_timer {
                 match self.reconnect() {
-                    Ok(restored) => reconnected |= restored,
-                    Err(_) => return (false, reconnected),
+                    Ok(restored) => batch.reconnected |= restored,
+                    Err(_) => return (false, batch),
                 }
                 continue;
             }
@@ -595,10 +589,10 @@ impl HotplugMonitor {
                 .as_mut()
                 .is_some_and(|socket| socket.read_event(&mut apply));
             if !socket_alive && !self.handle_socket_loss() {
-                return (false, reconnected);
+                return (false, batch);
             }
         }
-        (true, reconnected)
+        (true, batch)
     }
 
     /// Consume one relevant native event and apply its replacement semantics
@@ -609,30 +603,60 @@ impl HotplugMonitor {
         catalog: &mut DeviceCatalog,
     ) -> (bool, Option<CatalogRescan>) {
         let mut signal = None;
-        let (alive, reconnected) = self.read_event(|line| {
-            signal = merge_catalog_signal(signal.take(), decode_catalog_signal(line));
-        });
-        let rescan = match catalog_refresh(signal, reconnected) {
-            // Events can be lost while devd is down; reconnect maps to Full
-            // and reconciles the catalog before trusting the new connection.
-            Some(CatalogRefresh::Full) => Some(catalog.rescan(&[])),
-            Some(CatalogRefresh::Detached(subject)) => {
-                Some(catalog.rescan(std::slice::from_ref(&subject)))
+        // One devd socket knote yields one seqpacket per batch. A timer or
+        // reconnect can arrive alongside it.
+        let (alive, batch) = self.read_event(|line| signal = decode_catalog_signal(line));
+        let retry_due = batch.registration_tick && !self.pending_registrations.is_empty();
+        if signal.is_none() && !batch.reconnected && !retry_due {
+            return (alive, None);
+        }
+        if retry_due {
+            for remaining in self.pending_registrations.values_mut() {
+                *remaining -= 1;
             }
-            None => None,
-        };
-        (alive, rescan)
+        }
+        let mut detached = &[][..];
+        match &signal {
+            Some(CatalogSignal::NamedCreate(name)) => {
+                self.pending_registrations
+                    .insert(name.clone(), REGISTRATION_RETRIES);
+            }
+            Some(CatalogSignal::NamedDestroy(name)) => {
+                self.pending_registrations.remove(name);
+            }
+            Some(CatalogSignal::Detached(subject)) if !batch.reconnected => {
+                detached = std::slice::from_ref(subject);
+            }
+            _ => {}
+        }
+        let mut rescan = catalog.rescan(detached);
+        // virtual_oss creates its cdev before registering with sndstat.
+        // Each missing name has its own budget and all names share one timer.
+        self.pending_registrations
+            .retain(|name, remaining| *remaining > 0 && !catalog.has_user_device(name));
+        if !self.pending_registrations.is_empty() && !self.registration_timer_armed {
+            match self.arm_timer(REGISTRATION_TIMER_IDENT, REGISTRATION_RETRY_MS) {
+                Ok(()) => self.registration_timer_armed = true,
+                Err(error) => {
+                    self.pending_registrations.clear();
+                    rescan.error.get_or_insert_with(|| {
+                        crate::backend::CatalogError::new(error as i32, error.desc())
+                    });
+                }
+            }
+        }
+        (alive, Some(rescan))
     }
 
     /// Returns connection liveness plus the PCM unit named by a sound event.
     pub(super) fn read_mixer_event(&mut self) -> (bool, Option<u32>, bool) {
         let mut unit = None;
-        let (alive, reconnected) = self.read_event(|line| {
+        let (alive, batch) = self.read_event(|line| {
             if let Some(decoded) = decode_mixer_event(line) {
                 unit = Some(decoded);
             }
         });
-        (alive, unit, reconnected)
+        (alive, unit, batch.reconnected)
     }
 }
 
@@ -681,16 +705,18 @@ mod tests {
             Some(CatalogSignal::Attached)
         );
         assert_eq!(decode_catalog_signal("!system=USB"), None);
-        for payload in [
-            "!system=DEVFS subsystem=CDEV type=CREATE cdev=dsp.bose",
-            "!system=DEVFS subsystem=CDEV type=DESTROY cdev=dsp.bose",
-            "!system=SND subsystem=SNDSTAT type=CHANGE",
-        ] {
-            assert_eq!(
-                decode_catalog_signal(payload),
-                Some(CatalogSignal::Attached)
-            );
-        }
+        assert_eq!(
+            decode_catalog_signal("!system=DEVFS subsystem=CDEV type=CREATE cdev=dsp.bose"),
+            Some(CatalogSignal::NamedCreate("dsp.bose".into()))
+        );
+        assert_eq!(
+            decode_catalog_signal("!system=DEVFS subsystem=CDEV type=DESTROY cdev=dsp.bose"),
+            Some(CatalogSignal::NamedDestroy("dsp.bose".into()))
+        );
+        assert_eq!(
+            decode_catalog_signal("!system=SND subsystem=SNDSTAT type=CHANGE"),
+            Some(CatalogSignal::Attached)
+        );
         assert_eq!(
             decode_catalog_signal("!system=DEVFS subsystem=CDEV type=CREATE cdev=ttyU0"),
             None
@@ -703,33 +729,6 @@ mod tests {
         assert_eq!(
             decode_mixer_event("!system=SND subsystem=CONN type=NODEV"),
             None
-        );
-    }
-
-    #[test]
-    fn reconnect_forces_a_full_catalog_reconciliation() {
-        assert_eq!(
-            catalog_refresh(Some(CatalogSignal::Detached("uaudio3".into())), true),
-            Some(CatalogRefresh::Full)
-        );
-        assert_eq!(
-            catalog_refresh(Some(CatalogSignal::Detached("uaudio3".into())), false),
-            Some(CatalogRefresh::Detached("uaudio3".into()))
-        );
-    }
-
-    #[test]
-    fn batch_decode_preserves_relevant_signals() {
-        assert_eq!(
-            merge_catalog_signal(Some(CatalogSignal::Attached), None),
-            Some(CatalogSignal::Attached)
-        );
-        assert_eq!(
-            merge_catalog_signal(
-                Some(CatalogSignal::Detached("pcm3".into())),
-                Some(CatalogSignal::Detached("pcm4".into())),
-            ),
-            Some(CatalogSignal::Attached)
         );
     }
 
@@ -766,7 +765,7 @@ mod tests {
         let mut signal = None;
         assert_eq!(
             monitor.read_event(|line| signal = decode_catalog_signal(line)),
-            (true, false)
+            (true, HotplugBatch::default())
         );
         assert_eq!(signal, Some(CatalogSignal::Attached));
 
@@ -774,7 +773,7 @@ mod tests {
         drop(peer);
         pollfd.revents = 0;
         assert_eq!(unsafe { libc::poll(&mut pollfd, 1, 100) }, 1);
-        assert_eq!(monitor.read_event(|_| {}), (true, false));
+        assert_eq!(monitor.read_event(|_| {}), (true, HotplugBatch::default()));
         assert!(monitor.socket.is_none());
         assert_eq!(monitor.retry_delay_ms, 2);
         assert!(monitor.fd() >= 0);

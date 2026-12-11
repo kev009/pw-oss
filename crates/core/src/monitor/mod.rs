@@ -425,14 +425,7 @@ unsafe extern "C" fn init<B: backend::Backend>(
     let state = handle.cast::<State<B>>();
     assert!(!state.is_null(), "handle is not supposed to be null");
 
-    let catalog = match B::Catalog::scan() {
-        Ok(catalog) => catalog,
-        Err(err) => {
-            crate::error!(log, "{}: {}", B::Catalog::open_error_context(), err);
-            return -err.code();
-        }
-    };
-
+    // Subscribe before the snapshot so changes during enumeration are queued.
     // A missing native event service disables only hotplug; initial
     // enumeration still succeeds.
     let hotplug_monitor = match B::Hotplug::open() {
@@ -445,6 +438,14 @@ unsafe extern "C" fn init<B: backend::Backend>(
                 err
             );
             None
+        }
+    };
+
+    let catalog = match B::Catalog::scan() {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            crate::error!(log, "{}: {}", B::Catalog::open_error_context(), err);
+            return -err.code();
         }
     };
 

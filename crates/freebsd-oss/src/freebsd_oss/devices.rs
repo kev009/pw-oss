@@ -734,6 +734,10 @@ impl DeviceCatalog {
             .collect()
     }
 
+    pub(super) fn has_user_device(&self, name: &str) -> bool {
+        matches!(self.groups.get(name), Some(DeviceGroup::User { .. }))
+    }
+
     pub(super) fn rescan(&mut self, detached: &[String]) -> CatalogRescan {
         self.rescan_with(detached, read_device_groups)
     }

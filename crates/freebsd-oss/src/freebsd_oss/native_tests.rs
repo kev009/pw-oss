@@ -346,6 +346,23 @@ fn registered_virtual_oss_device_lifecycle() {
     }
 
     let name = format!("dsp.pwtest{}", std::process::id());
+    let mut monitor = HotplugMonitor::open().unwrap();
+    let mut catalog = DeviceCatalog::scan().unwrap();
+    let (socket, peer) = super::sys::DevdSocket::test_pair();
+    let mut early_monitor = HotplugMonitor::test_with_socket(socket);
+    let mut early_catalog = DeviceCatalog::scan().unwrap();
+    // Deliver CREATE before registration and withhold all subsequent devd
+    // messages. Only the monitor's own retry can discover this provider.
+    peer.send(format!("!system=DEVFS subsystem=CDEV type=CREATE cdev={name}").as_bytes())
+        .unwrap();
+    poll_catalog(
+        &mut early_monitor,
+        &mut early_catalog,
+        Duration::from_secs(2),
+        |_| true,
+    );
+    assert!(!early_catalog.has_user_device(&name));
+
     let provider = Provider(
         Command::new("/usr/sbin/virtual_oss")
             .args([
@@ -367,20 +384,18 @@ fn registered_virtual_oss_device_lifecycle() {
             .spawn()
             .expect("start a null-backed Virtual OSS provider"),
     );
-    let mut catalog = wait_until(Duration::from_secs(10), || {
-        let catalog = DeviceCatalog::scan().ok()?;
-        catalog
-            .snapshots()
-            .iter()
-            .any(|group| {
-                group
-                    .properties
-                    .iter()
-                    .any(|(key, value)| key == USER_DEVICE && value == &name)
-            })
-            .then_some(catalog)
-    })
-    .expect("Virtual OSS must appear in a startup scan");
+    let added = |changes: &[CatalogChange]| {
+        changes.iter().any(|change|
+        matches!(change, CatalogChange::Added { snapshot, .. } if snapshot.properties.iter().any(|(key, value)| key == USER_DEVICE && value == &name)))
+    };
+    poll_catalog(
+        &mut early_monitor,
+        &mut early_catalog,
+        Duration::from_secs(10),
+        added,
+    );
+    poll_catalog(&mut monitor, &mut catalog, Duration::from_secs(10), added);
+    assert!(DeviceCatalog::scan().unwrap().has_user_device(&name));
     let mut groups = catalog.snapshots().into_iter().filter(|group| {
         group
             .properties
@@ -425,11 +440,14 @@ fn registered_virtual_oss_device_lifecycle() {
     assert!(status.success(), "unprivileged discovery failed: {status}");
 
     drop(provider);
-    wait_until(Duration::from_secs(10), || {
-        catalog.rescan(&[]).changes.into_iter().any(|change|
-            matches!(change, CatalogChange::Removed { object_id, .. } if object_id == group.object_id)
-        ).then_some(())
-    }).expect("the named group must be removed when the provider exits");
+    poll_catalog(
+        &mut monitor,
+        &mut catalog,
+        Duration::from_secs(10),
+        |changes| {
+            changes.iter().any(|change| matches!(change, CatalogChange::Removed { object_id, .. } if *object_id == group.object_id))
+        },
+    );
 }
 
 #[test]
