@@ -724,28 +724,30 @@ pub(crate) struct DeviceCatalog {
     groups: Groups,
 }
 
-impl DeviceCatalog {
-    pub(crate) const fn open_error_context() -> &'static str {
+impl crate::backend::DeviceCatalog for DeviceCatalog {
+    fn open_error_context() -> &'static str {
         "Can't open /dev/sndstat"
     }
 
-    pub(crate) const fn refresh_error_context() -> &'static str {
+    fn refresh_error_context() -> &'static str {
         "can't re-read sndstat"
     }
 
-    pub(crate) fn scan() -> Result<Self, CatalogError> {
+    fn scan() -> Result<Self, CatalogError> {
         read_device_groups(&Groups::new())
             .map(|groups| Self { groups })
             .map_err(|error| CatalogError::new(error as i32, error.desc()))
     }
 
-    pub(crate) fn snapshots(&self) -> Vec<CatalogGroupSnapshot> {
+    fn snapshots(&self) -> Vec<CatalogGroupSnapshot> {
         self.groups
             .iter()
             .map(|(key, group)| group.snapshot(key))
             .collect()
     }
+}
 
+impl DeviceCatalog {
     pub(super) fn has_user_device(&self, name: &str) -> bool {
         matches!(self.groups.get(name), Some(DeviceGroup::User { .. }))
     }
@@ -818,24 +820,6 @@ impl DeviceCatalog {
             changes,
             error: None,
         }
-    }
-}
-
-impl crate::backend::DeviceCatalog for DeviceCatalog {
-    fn open_error_context() -> &'static str {
-        Self::open_error_context()
-    }
-
-    fn refresh_error_context() -> &'static str {
-        Self::refresh_error_context()
-    }
-
-    fn scan() -> Result<Self, CatalogError> {
-        Self::scan()
-    }
-
-    fn snapshots(&self) -> Vec<CatalogGroupSnapshot> {
-        self.snapshots()
     }
 }
 

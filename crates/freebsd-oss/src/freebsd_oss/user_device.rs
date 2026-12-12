@@ -234,6 +234,7 @@ impl UserDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::RouteController as _;
     use crate::freebsd_oss::RouteController;
 
     #[test]

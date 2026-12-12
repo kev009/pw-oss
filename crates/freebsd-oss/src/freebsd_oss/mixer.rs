@@ -360,7 +360,62 @@ fn selection_notification_flags(
 }
 
 impl RouteController {
-    pub(crate) fn probe(snapshot: &DeviceSnapshot) -> (Self, Vec<RouteSnapshot>) {
+    fn resolve_controls(&mut self, pos: usize) {
+        let binding = &mut self.bindings[pos];
+        if binding.follows_recsrc
+            && let Some((control, true)) = self.mixers[binding.mixer].mixer.input_control()
+        {
+            let mixer = &self.mixers[binding.mixer].mixer;
+            binding.volume_control = mixer.level(control).map(|_| control);
+            binding.mute_control = mixer.muted(control).map(|_| control);
+        }
+    }
+
+    fn refresh(&mut self, routes: &mut [RouteSnapshot], pos: usize) {
+        self.resolve_controls(pos);
+        let binding = &self.bindings[pos];
+        routes[pos].volume.hardware = binding.volume_control.is_some();
+        routes[pos].mute.hardware = binding.mute_control.is_some();
+        if let Some((left, right)) = binding
+            .volume_control
+            .and_then(|control| self.mixers[binding.mixer].mixer.level(control))
+        {
+            set_native_levels(&mut routes[pos].volume, (left, right));
+        }
+        if let Some(mute) = binding
+            .mute_control
+            .and_then(|control| self.mixers[binding.mixer].mixer.muted(control))
+        {
+            routes[pos].mute.value = mute;
+        }
+    }
+
+    fn sync_source(
+        &mut self,
+        routes: &mut [RouteSnapshot],
+        mixer_index: usize,
+    ) -> Option<Vec<usize>> {
+        if !self
+            .bindings
+            .iter()
+            .any(|binding| binding.mixer == mixer_index && binding.source.is_some())
+        {
+            return None;
+        }
+        let recsrc = self.mixers[mixer_index].mixer.recsrc()?;
+        let selected = selected_recording_sources(self.mixers[mixer_index].mixer.recmask(), recsrc);
+        let changed = sync_source_routes(routes, &self.bindings, mixer_index, selected);
+        for &pos in &changed {
+            if routes[pos].active {
+                self.refresh(routes, pos);
+            }
+        }
+        Some(changed)
+    }
+}
+
+impl crate::backend::RouteController<HotplugMonitor> for RouteController {
+    fn probe(snapshot: &DeviceSnapshot) -> (Self, Vec<RouteSnapshot>) {
         let mut devices = BTreeMap::<u32, (bool, bool)>::new();
         for endpoint in &snapshot.endpoints {
             // Child object ids are local to a SPA device. Only a numbered
@@ -523,64 +578,7 @@ impl RouteController {
         (Self { bindings, mixers }, routes)
     }
 
-    fn position(&self, routes: &[RouteSnapshot], key: RouteKey) -> Option<usize> {
-        routes.iter().position(|route| route.key == key)
-    }
-
-    fn resolve_controls(&mut self, pos: usize) {
-        let binding = &mut self.bindings[pos];
-        if binding.follows_recsrc
-            && let Some((control, true)) = self.mixers[binding.mixer].mixer.input_control()
-        {
-            let mixer = &self.mixers[binding.mixer].mixer;
-            binding.volume_control = mixer.level(control).map(|_| control);
-            binding.mute_control = mixer.muted(control).map(|_| control);
-        }
-    }
-
-    fn refresh(&mut self, routes: &mut [RouteSnapshot], pos: usize) {
-        self.resolve_controls(pos);
-        let binding = &self.bindings[pos];
-        routes[pos].volume.hardware = binding.volume_control.is_some();
-        routes[pos].mute.hardware = binding.mute_control.is_some();
-        if let Some((left, right)) = binding
-            .volume_control
-            .and_then(|control| self.mixers[binding.mixer].mixer.level(control))
-        {
-            set_native_levels(&mut routes[pos].volume, (left, right));
-        }
-        if let Some(mute) = binding
-            .mute_control
-            .and_then(|control| self.mixers[binding.mixer].mixer.muted(control))
-        {
-            routes[pos].mute.value = mute;
-        }
-    }
-
-    fn sync_source(
-        &mut self,
-        routes: &mut [RouteSnapshot],
-        mixer_index: usize,
-    ) -> Option<Vec<usize>> {
-        if !self
-            .bindings
-            .iter()
-            .any(|binding| binding.mixer == mixer_index && binding.source.is_some())
-        {
-            return None;
-        }
-        let recsrc = self.mixers[mixer_index].mixer.recsrc()?;
-        let selected = selected_recording_sources(self.mixers[mixer_index].mixer.recmask(), recsrc);
-        let changed = sync_source_routes(routes, &self.bindings, mixer_index, selected);
-        for &pos in &changed {
-            if routes[pos].active {
-                self.refresh(routes, pos);
-            }
-        }
-        Some(changed)
-    }
-
-    pub(crate) fn refresh_all(&mut self, routes: &mut [RouteSnapshot]) {
+    fn refresh_all(&mut self, routes: &mut [RouteSnapshot]) {
         for mixer in 0..self.mixers.len() {
             let _ = self.sync_source(routes, mixer);
         }
@@ -589,7 +587,7 @@ impl RouteController {
         }
     }
 
-    pub(crate) fn poll(&mut self, routes: &mut [RouteSnapshot]) -> Vec<RouteChange> {
+    fn poll(&mut self, routes: &mut [RouteSnapshot]) -> Vec<RouteChange> {
         let mut changes = Vec::new();
         for mixer_index in 0..self.mixers.len() {
             let Some(counter) = self.mixers[mixer_index].mixer.modify_counter() else {
@@ -635,13 +633,13 @@ impl RouteController {
         changes
     }
 
-    pub(crate) fn apply(
+    fn apply(
         &mut self,
         routes: &mut [RouteSnapshot],
         key: RouteKey,
         update: RouteUpdate,
     ) -> RouteChange {
-        let Some(pos) = self.position(routes, key) else {
+        let Some(pos) = routes.iter().position(|route| route.key == key) else {
             return RouteChange::default();
         };
         let mut selected = None;
@@ -788,7 +786,7 @@ impl RouteController {
         }
     }
 
-    pub(crate) const fn watch_policy(&self) -> RouteWatchPolicy {
+    fn watch_policy(&self) -> RouteWatchPolicy {
         RouteWatchPolicy {
             // FreeBSD's mixer modify counter is only a hint and RECSRC does
             // not increment it, so native events cannot replace value polling.
@@ -797,58 +795,20 @@ impl RouteController {
         }
     }
 
-    fn handles_native_unit(&self, routes: &[RouteSnapshot], unit: u32) -> bool {
-        routes.iter().any(|route| route.node_id / 2 == unit)
-    }
-
-    pub(crate) fn read_hotplug(
-        &self,
-        routes: &[RouteSnapshot],
-        monitor: &mut HotplugMonitor,
-    ) -> (bool, bool) {
+    fn read_hotplug(&self, routes: &[RouteSnapshot], monitor: &mut HotplugMonitor) -> (bool, bool) {
         let (alive, unit, reconnected) = monitor.read_mixer_event();
         (
             alive,
-            reconnected || unit.is_some_and(|unit| self.handles_native_unit(routes, unit)),
+            reconnected
+                || unit.is_some_and(|unit| routes.iter().any(|route| route.node_id / 2 == unit)),
         )
-    }
-}
-
-impl crate::backend::RouteController<HotplugMonitor> for RouteController {
-    fn probe(snapshot: &DeviceSnapshot) -> (Self, Vec<RouteSnapshot>) {
-        Self::probe(snapshot)
-    }
-
-    fn refresh_all(&mut self, routes: &mut [RouteSnapshot]) {
-        self.refresh_all(routes);
-    }
-
-    fn poll(&mut self, routes: &mut [RouteSnapshot]) -> Vec<RouteChange> {
-        self.poll(routes)
-    }
-
-    fn apply(
-        &mut self,
-        routes: &mut [RouteSnapshot],
-        key: RouteKey,
-        update: RouteUpdate,
-    ) -> RouteChange {
-        self.apply(routes, key, update)
-    }
-
-    fn watch_policy(&self) -> RouteWatchPolicy {
-        self.watch_policy()
-    }
-
-    fn read_hotplug(&self, routes: &[RouteSnapshot], monitor: &mut HotplugMonitor) -> (bool, bool) {
-        self.read_hotplug(routes, monitor)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::StreamDirection;
+    use crate::backend::{RouteController as _, StreamDirection};
 
     fn route(active: bool) -> RouteSnapshot {
         RouteSnapshot {
