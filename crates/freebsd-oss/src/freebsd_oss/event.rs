@@ -11,7 +11,7 @@ use crate::backend::{
 };
 
 use super::devices::DeviceCatalog;
-use super::sys::{DevdSocket, LibcFd};
+use super::sys::{DevdSocket, OssFd};
 
 const TIMER_IDENT: libc::uintptr_t = 1;
 const DEVD_RETRY_TIMER_IDENT: libc::uintptr_t = 2;
@@ -31,7 +31,7 @@ struct RegisteredStream {
 }
 
 pub(crate) struct OssWakeDriver {
-    fd: LibcFd,
+    fd: OssFd,
     registered: Option<RegisteredStream>,
     next_registration_key: usize,
     // The device knote normally wins the wake race. The one-shot deadline
@@ -43,7 +43,7 @@ pub(crate) struct OssWakeDriver {
 impl OssWakeDriver {
     pub(crate) fn new() -> Result<Self, WakeError> {
         Ok(Self {
-            fd: LibcFd::kqueue().map_err(WakeError::new)?,
+            fd: OssFd::kqueue().map_err(WakeError::new)?,
             registered: None,
             next_registration_key: 0,
             timer_armed: Cell::new(false),
@@ -415,7 +415,7 @@ fn kevent_read_error_is_fatal(error: Errno) -> bool {
 /// closes existing clients; keep the kqueue watched by SPA alive and use its
 /// timer filter to reconnect without spinning the main loop.
 pub(crate) struct HotplugMonitor {
-    queue: LibcFd,
+    queue: OssFd,
     socket: Option<DevdSocket>,
     socket_key: usize,
     retry_delay_ms: u32,
@@ -426,7 +426,7 @@ pub(crate) struct HotplugMonitor {
 impl HotplugMonitor {
     pub(crate) fn open() -> Result<Self, std::io::Error> {
         let queue =
-            LibcFd::kqueue().map_err(|error| std::io::Error::from_raw_os_error(error as c_int))?;
+            OssFd::kqueue().map_err(|error| std::io::Error::from_raw_os_error(error as c_int))?;
         let mut monitor = Self {
             queue,
             socket: None,
@@ -453,7 +453,7 @@ impl HotplugMonitor {
 
     #[cfg(test)]
     pub(super) fn test_with_socket(socket: DevdSocket) -> Self {
-        let queue = LibcFd::kqueue().unwrap();
+        let queue = OssFd::kqueue().unwrap();
         let mut monitor = Self {
             queue,
             socket: None,

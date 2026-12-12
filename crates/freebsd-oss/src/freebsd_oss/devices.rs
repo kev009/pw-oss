@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_char, c_int};
 
 use super::abi::*;
-use super::sys::{LibcFd, NvList, NvRef, SysctlReader};
+use super::sys::{NvList, NvRef, OssFd, SysctlReader};
 use super::user_device::UserDevice;
 use crate::backend::{
     CatalogChange, CatalogError, CatalogGroupSnapshot, CatalogRescan, ConfigurationFlags,
@@ -33,7 +33,7 @@ pub(crate) struct SndstatDspInfo {
 
 // one packed snapshot of every sound device from sndstat(4)
 pub(super) fn sndstat_snapshot() -> Option<NvList> {
-    let fd = LibcFd::open(c"/dev/sndstat", libc::O_RDONLY)?;
+    let fd = OssFd::open(c"/dev/sndstat", libc::O_RDONLY).ok()?;
     NvList::unpack(&sndstat_snapshot_bytes(fd.raw())?)
 }
 
@@ -222,7 +222,7 @@ fn select_busy_owner(
 
 fn busy_owner(path: &str, play: bool) -> Option<BusyOwner> {
     let (control_path, unit) = mixer_control_path(path)?;
-    let fd = LibcFd::open(&control_path, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let fd = OssFd::open(&control_path, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
     let infos = (0..4096).map_while(|device| engine_info_at(fd.raw(), device));
     select_busy_owner(unit, play, infos)
 }
@@ -292,7 +292,7 @@ fn native_rates(path: &str, play: bool) -> Vec<u32> {
     let Some((control_path, unit)) = mixer_control_path(path) else {
         return vec![];
     };
-    let Some(fd) = LibcFd::open(&control_path, libc::O_RDONLY | libc::O_NONBLOCK) else {
+    let Ok(fd) = OssFd::open(&control_path, libc::O_RDONLY | libc::O_NONBLOCK) else {
         return vec![];
     };
     let infos = (0..4096).map_while(|device| engine_info_at(fd.raw(), device));
@@ -356,7 +356,7 @@ fn probe_pcm_caps(path: &str, play: bool, native: Option<SndstatDspInfo>) -> Opt
 
     let cpath = CString::new(path).ok()?;
     let mode = if play { libc::O_WRONLY } else { libc::O_RDONLY };
-    let Some(fd) = LibcFd::open(&cpath, mode | libc::O_NONBLOCK) else {
+    let Ok(fd) = OssFd::open(&cpath, mode | libc::O_NONBLOCK) else {
         // busy or transiently gone: the native info still beats the caller's
         // conservative stereo fallback
         return native.as_ref().map(|nv| caps_from_sndstat(nv, vec![]));

@@ -16,7 +16,7 @@ use std::ffi::{CString, c_char, c_int, c_uint, c_ulong};
 use libspa::sys::{SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR};
 
 use super::event::HotplugMonitor;
-use super::sys::{IoctlPod, LibcFd, ioctl_int, ioctl_read};
+use super::sys::{IoctlPod, OssFd, ioctl_int, ioctl_read};
 use crate::backend::{
     DeviceSnapshot, RouteAvailability, RouteChange, RouteDiagnostic, RouteKey, RouteMute,
     RouteSelectionOutcome, RouteSnapshot, RouteUpdate, RouteValueUpdate, RouteVolume,
@@ -83,7 +83,7 @@ fn write_req(dev: c_uint) -> c_ulong {
 const SOUND_MIXER_INFO: c_ulong = libc::_IOR::<MixerInfo>(b'M' as c_ulong, 101);
 
 pub(crate) struct Mixer {
-    fd: LibcFd,
+    fd: OssFd,
     devmask: u32,
     recmask: u32,
 }
@@ -92,7 +92,7 @@ impl Mixer {
     // None when the pcm device has no mixer (ENOENT) or it can't be queried
     pub(crate) fn open(unit: u32) -> Option<Self> {
         let path = CString::new(format!("/dev/mixer{unit}")).ok()?;
-        let fd = LibcFd::open(&path, libc::O_RDWR)?;
+        let fd = OssFd::open(&path, libc::O_RDWR).ok()?;
         let mut mixer = Self {
             fd,
             devmask: 0,
@@ -880,7 +880,7 @@ mod tests {
         let (read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
         let mixer = Mixer {
             // SAFETY: pipe_pair transfers the open descriptor to this owner.
-            fd: unsafe { LibcFd::from_raw(write_fd) },
+            fd: unsafe { OssFd::from_raw(write_fd) },
             devmask: 1,
             recmask: 1,
         };
@@ -1011,7 +1011,7 @@ mod tests {
         let (read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
         let mixer = Mixer {
             // SAFETY: pipe_pair transfers the open descriptor to this owner.
-            fd: unsafe { LibcFd::from_raw(write_fd) },
+            fd: unsafe { OssFd::from_raw(write_fd) },
             devmask: 1,
             recmask: 0,
         };
@@ -1062,7 +1062,7 @@ mod tests {
         let (read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
         let mixer = Mixer {
             // SAFETY: pipe_pair transfers the open descriptor to this owner.
-            fd: unsafe { LibcFd::from_raw(write_fd) },
+            fd: unsafe { OssFd::from_raw(write_fd) },
             devmask: 1,
             recmask: 0,
         };
