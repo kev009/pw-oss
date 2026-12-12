@@ -1,6 +1,6 @@
 use std::os::fd::{AsRawFd, RawFd};
 
-use uds::UnixSeqpacketConn;
+use uds::nonblocking::UnixSeqpacketConn;
 
 pub(crate) struct DevdSocket {
     socket: UnixSeqpacketConn,
@@ -46,5 +46,22 @@ impl DevdSocket {
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_devd_queue_stays_connected() {
+        let (mut socket, peer) = DevdSocket::test_pair();
+        assert!(socket.read_event(|_| panic!("empty socket delivered an event")));
+        peer.send(b"+pcm12").unwrap();
+        let mut received = false;
+        assert!(socket.read_event(|line| received = line == "+pcm12"));
+        assert!(received);
+        drop(peer);
+        assert!(!socket.read_event(|_| panic!("EOF delivered an event")));
     }
 }
