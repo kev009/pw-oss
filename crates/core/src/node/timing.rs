@@ -598,9 +598,9 @@ pub(super) fn arm_timer<D: Direction>(state: &DataState<D>, value_ns: u64, flags
         let delay_ns = if value_ns == 0 || flags == 0 {
             value_ns
         } else {
-            try_now_ns(&state.data_system)
-                .map(|now| deadline_delay(value_ns, now))
-                .unwrap_or(SPA_NSEC_PER_SEC as u64 / 100)
+            try_now_ns(&state.data_system).map_or(SPA_NSEC_PER_SEC as u64 / 100, |now| {
+                deadline_delay(value_ns, now)
+            })
         };
         if let Err(err) = driver.arm_timer(delay_ns) {
             crate::warn!(

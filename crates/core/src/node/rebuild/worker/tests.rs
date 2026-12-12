@@ -169,11 +169,10 @@ fn rebuild_wait_idle_covers_a_producer_mid_publication() {
     });
     claimed_rx.recv().expect("producer owns WORK_BUSY");
 
-    let waiter_endpoint = endpoint.clone();
     let (idle_tx, idle_rx) = std::sync::mpsc::channel();
     let waiter = std::thread::spawn(move || {
         idle_tx
-            .send(waiter_endpoint.wait_idle())
+            .send(endpoint.wait_idle())
             .expect("test receiver lives");
     });
     assert!(

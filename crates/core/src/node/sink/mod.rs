@@ -925,7 +925,7 @@ impl<B: backend::Backend> Direction for SinkDir<B> {
     // estimate, so a stable omission does not bias its correction.
     fn servo_fill(port: &mut Port<SinkDir<B>>) -> u32 {
         let fill = measured_fill(port);
-        let stride = port.stride_rate().map(|(stride, _)| stride).unwrap_or(1);
+        let stride = port.stride_rate().map_or(1, |(stride, _)| stride);
         settle_target(port, fill, stride);
         fill
     }
