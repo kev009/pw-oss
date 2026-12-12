@@ -4,9 +4,7 @@
 //! them pure and together makes the policy testable without opening a device
 //! and keeps numerical OSS ring policy out of the SPA node.
 
-use std::sync::LazyLock;
-
-use super::sys::SysctlReader;
+use super::kernel::SOUND_FEATURES;
 use crate::backend::{
     CaptureBufferGeometry, CaptureBufferRequest, PlaybackBufferGeometry, PlaybackBufferRequest,
 };
@@ -23,24 +21,13 @@ pub(super) struct BufferLimits {
     pub(super) max_bytes: u32,
 }
 
-// Stream configuration reads this before the stream reaches the data loop.
-pub(super) static BUFFER_LIMITS: LazyLock<BufferLimits> = LazyLock::new(|| {
-    BufferLimits::for_osreldate(SysctlReader::new().read_u32("kern.osreldate").unwrap_or(0))
-});
-
 impl BufferLimits {
-    fn for_osreldate(version: u32) -> Self {
-        // The change landed during 1600019 and was merged during 1501501.
-        // The next osreldate on each branch unambiguously includes it.
-        let scaled = (1_501_502..1_600_000).contains(&version) || version >= 1_600_020;
-        Self {
-            max_bytes: if scaled {
-                SCALED_BUFFER_MAX_BYTES
-            } else {
-                FIXED_BUFFER_BYTES
-            },
-        }
-    }
+    pub(super) const FIXED: Self = Self {
+        max_bytes: FIXED_BUFFER_BYTES,
+    };
+    pub(super) const SCALED: Self = Self {
+        max_bytes: SCALED_BUFFER_MAX_BYTES,
+    };
 
     pub(super) fn capacity(&self, stride: u32, rate: u32) -> u32 {
         (u64::from(stride) * u64::from(rate))
@@ -227,7 +214,9 @@ pub(crate) fn capture_buffer_plan(
     request: CaptureBufferRequest,
     fragment_bytes: u32,
 ) -> (u32, u32) {
-    let limit = BUFFER_LIMITS.capacity(request.stride, request.device_rate);
+    let limit = SOUND_FEATURES
+        .buffer_limits
+        .capacity(request.stride, request.device_rate);
     let max_period = max_buffer_period_bytes(
         request.stride,
         request.device_rate,
@@ -286,7 +275,9 @@ pub(crate) fn playback_buffer_plan(
     let hardware_quantum =
         delivery_quantum_bytes(delivery_quantum_ns, request.device_rate, request.stride);
     let write_max = request.period_bytes.max(request.maximum_write_bytes);
-    let limit = BUFFER_LIMITS.capacity(request.stride, request.device_rate);
+    let limit = SOUND_FEATURES
+        .buffer_limits
+        .capacity(request.stride, request.device_rate);
     let max_period = max_buffer_period_bytes(
         request.stride,
         request.device_rate,
@@ -422,7 +413,7 @@ mod tests {
                 advertised_quantum_cap_frames(stride, rate, FIXED_BUFFER_BYTES),
                 Some(fixed_cap)
             );
-            let scaled_capacity = BufferLimits::for_osreldate(1_502_000).capacity(stride, rate);
+            let scaled_capacity = BufferLimits::SCALED.capacity(stride, rate);
             assert_eq!(
                 advertised_quantum_cap_frames(stride, rate, scaled_capacity),
                 None
@@ -435,18 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn buffer_capacity_follows_the_running_kernel() {
-        for version in [0, 1_405_000, 1_501_501, 1_600_000, 1_600_019] {
-            let limits = BufferLimits::for_osreldate(version);
-            assert_eq!(limits.capacity(40, 48_000), FIXED_BUFFER_BYTES);
-            assert_eq!(limits.capacity(u32::MAX, u32::MAX), FIXED_BUFFER_BYTES);
-        }
-        for version in [1_501_502, 1_502_000, 1_599_999, 1_600_020] {
-            let limits = BufferLimits::for_osreldate(version);
-            assert_eq!(limits.capacity(8, 48_000), FIXED_BUFFER_BYTES);
-            assert_eq!(limits.capacity(40, 48_000), 384_000);
-            assert_eq!(limits.capacity(u32::MAX, u32::MAX), SCALED_BUFFER_MAX_BYTES);
-        }
+    fn buffer_capacity_respects_kernel_limits() {
+        let fixed = BufferLimits::FIXED;
+        assert_eq!(fixed.capacity(40, 48_000), FIXED_BUFFER_BYTES);
+        assert_eq!(fixed.capacity(u32::MAX, u32::MAX), FIXED_BUFFER_BYTES);
+        let scaled = BufferLimits::SCALED;
+        assert_eq!(scaled.capacity(8, 48_000), FIXED_BUFFER_BYTES);
+        assert_eq!(scaled.capacity(40, 48_000), 384_000);
+        assert_eq!(scaled.capacity(u32::MAX, u32::MAX), SCALED_BUFFER_MAX_BYTES);
     }
 
     #[test]
