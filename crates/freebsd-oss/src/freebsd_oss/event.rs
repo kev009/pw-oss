@@ -677,6 +677,7 @@ impl crate::backend::HotplugMonitor<super::devices::DeviceCatalog> for HotplugMo
 mod tests {
     use super::*;
     use crate::backend::{StreamToken, test_transport};
+    use std::os::fd::AsRawFd;
 
     const TEST_STREAM: StreamIdentity = StreamIdentity::new(StreamToken::for_port(0), 7);
 
@@ -827,10 +828,10 @@ mod tests {
 
     #[test]
     fn device_registration_delivers_through_the_nested_queue() {
-        let (read_fd, write_fd) = test_transport::pipe_pair(true, true);
+        let (_read_fd, write_fd) = test_transport::pipe_pair(true, true);
         let mut driver = OssWakeDriver::new().unwrap();
         driver
-            .register_stream(write_fd, true, TEST_STREAM, 8)
+            .register_stream(write_fd.as_raw_fd(), true, TEST_STREAM, 8)
             .unwrap();
 
         wait_until_readable(&driver);
@@ -845,7 +846,7 @@ mod tests {
         // intentionally idempotent. The deadline timer must remain able to
         // wake the driver in that no-new-edge state.
         driver
-            .register_stream(write_fd, true, TEST_STREAM, 8)
+            .register_stream(write_fd.as_raw_fd(), true, TEST_STREAM, 8)
             .unwrap();
         assert_eq!(driver.next_event().unwrap(), None);
         driver.arm_timer(1).unwrap();
@@ -853,22 +854,18 @@ mod tests {
         assert_eq!(driver.next_event().unwrap(), Some(WakeEvent::Timer));
 
         driver.unregister_stream().unwrap();
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
     }
 
     #[test]
     fn simultaneous_device_and_watchdog_wake_once() {
-        let (read_fd, write_fd) = test_transport::pipe_pair(true, true);
+        let (_read_fd, write_fd) = test_transport::pipe_pair(true, true);
         let mut driver = OssWakeDriver::new().unwrap();
         // Wait for the timer before adding the already-writable pipe. Both
         // knotes will be pending when the driver reads its first event batch.
         driver.arm_timer(1).unwrap();
         wait_until_readable(&driver);
         driver
-            .register_stream(write_fd, true, TEST_STREAM, 8)
+            .register_stream(write_fd.as_raw_fd(), true, TEST_STREAM, 8)
             .unwrap();
         let Some(WakeEvent::Stream(event)) = driver.next_event().unwrap() else {
             panic!("the device snapshot should win the watchdog race");
@@ -878,10 +875,6 @@ mod tests {
         assert_eq!(driver.next_event().unwrap(), None);
 
         driver.unregister_stream().unwrap();
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
     }
 
     #[test]
@@ -935,18 +928,13 @@ mod tests {
 
     #[test]
     fn unregister_tolerates_a_device_closed_by_teardown() {
-        let (read_fd, write_fd) = test_transport::pipe_pair(true, true);
+        let (_read_fd, write_fd) = test_transport::pipe_pair(true, true);
         let mut driver = OssWakeDriver::new().unwrap();
         driver
-            .register_stream(write_fd, true, TEST_STREAM, 8)
+            .register_stream(write_fd.as_raw_fd(), true, TEST_STREAM, 8)
             .unwrap();
-        unsafe {
-            libc::close(write_fd);
-        }
+        drop(write_fd);
         driver.unregister_stream().unwrap();
-        unsafe {
-            libc::close(read_fd);
-        }
     }
 
     #[test]

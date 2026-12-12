@@ -19,7 +19,6 @@ use super::super::{
     take_polled_xruns, take_wake_xruns, wake_queue_fill,
 };
 use libspa::sys::SPA_IO_CLOCK_FLAG_XRUN_RECOVER;
-use std::ffi::c_int;
 
 type SinkDir = GenericSinkDir<FakeBackend>;
 
@@ -55,7 +54,7 @@ fn test_port_with_stream(dsp: FakeStream, target_delay: u32, period: u32) -> Por
 // The fd-backed port exercises native nonblocking I/O. Tests that require an
 // exact short write use the buffered fake because pipe capacity semantics vary
 // across kernels.
-fn test_port(write_fd: c_int, target_delay: u32, period: u32) -> Port<SinkDir> {
+fn test_port(write_fd: std::os::fd::OwnedFd, target_delay: u32, period: u32) -> Port<SinkDir> {
     test_port_with_stream(FakeStream::test_on_fd(write_fd, 8), target_delay, period)
 }
 
@@ -67,7 +66,7 @@ fn buffered_test_port(capacity: usize, target_delay: u32, period: u32) -> Port<S
 
 #[test]
 fn playback_wake_supplies_fill_and_xrun_deltas() {
-    let (r, w) = pipe_pair(true, true);
+    let (_r, w) = pipe_pair(true, true);
     let mut port = test_port(w, 4096, 2048);
     port.config = Some(PortConfig {
         format: libspa::param::audio::AudioFormat::S16LE,
@@ -103,12 +102,11 @@ fn playback_wake_supplies_fill_and_xrun_deltas() {
     reset_stream_epoch(&mut port);
     assert!(port.stream_wake.is_none());
     assert!(!port.rebuild_required);
-    unsafe { libc::close(r) };
 }
 
 #[test]
 fn playback_wake_reports_the_live_buffer_state() {
-    let (r, w) = pipe_pair(true, true);
+    let (_r, w) = pipe_pair(true, true);
     let mut port = test_port(w, 20_480, 16_384);
     port.ext.buffer_size = 65_536;
     assert_eq!(
@@ -133,7 +131,6 @@ fn playback_wake_reports_the_live_buffer_state() {
         <SinkDir as Direction>::wake_buffer_state(&port).target_fill_bytes,
         8_192
     );
-    unsafe { libc::close(r) };
 }
 
 #[test]
@@ -148,7 +145,7 @@ fn disconnected_playback_transport_queues_a_rebuild() {
         flags: 0,
         stride: 8,
     });
-    unsafe { libc::close(r) };
+    drop(r);
 
     let outcome = port.dsp.write(&[0; 1_024]);
     assert_eq!(outcome.status, IoStatus::Disconnected);
@@ -217,7 +214,7 @@ fn recovery_holds_buffers_until_the_clock_passes_the_event() {
     assert_eq!(n.bytes, 2048);
     assert_eq!(port.ext.xrun_timestamp, 5_000);
     assert!(
-        drain(r).is_empty(),
+        drain(&r).is_empty(),
         "a held buffer must not reach the device"
     );
 
@@ -225,17 +222,16 @@ fn recovery_holds_buffers_until_the_clock_passes_the_event() {
     let n = recover_or_hold(&mut port, 6_000, SPA_IO_CLOCK_FLAG_XRUN_RECOVER, &data);
     assert_eq!(n.bytes, 2048);
     assert_eq!(port.ext.xrun_timestamp, 5_000);
-    assert!(drain(r).is_empty());
+    assert!(drain(&r).is_empty());
 
     // past the event with no host recovery: re-primes and writes
     let n = recover_or_hold(&mut port, 6_000, 0, &data);
     assert_eq!(n.bytes, 2048);
     assert_eq!(port.ext.xrun_timestamp, 0);
-    let out = drain(r);
+    let out = drain(&r);
     assert_eq!(out.len(), 4096 + 2048);
     assert!(out[..4096].iter().all(|&b| b == 0));
     assert_eq!(&out[4096..], &data[..]);
-    unsafe { libc::close(r) };
 }
 
 #[test]
@@ -251,11 +247,10 @@ fn recovery_restores_safe_headroom_without_filling_the_latency_goal() {
     // fill_floor(2048, 1024) = 3072: enough safe headroom, not the 8192 goal.
     assert_eq!(port.ext.target_delay, 3072);
     assert_eq!(port.ext.target_goal, 8192);
-    let out = drain(r);
+    let out = drain(&r);
     assert_eq!(out.len(), 3072 + data.len());
     assert!(out[..3072].iter().all(|&b| b == 0));
     assert_eq!(&out[3072..], data);
-    unsafe { libc::close(r) };
 }
 
 #[test]
@@ -268,11 +263,10 @@ fn steady_recovery_restores_the_full_live_target() {
 
     assert_eq!(recover_or_hold(&mut port, 2_000, 0, &data).bytes, 2048);
     assert_eq!(port.ext.target_delay, 4096);
-    let out = drain(r);
+    let out = drain(&r);
     assert_eq!(out.len(), 4096 + data.len());
     assert!(out[..4096].iter().all(|&b| b == 0));
     assert_eq!(&out[4096..], data);
-    unsafe { libc::close(r) };
 }
 
 #[test]
@@ -291,7 +285,7 @@ fn resume_writes_the_first_buffer_without_an_xrun_hold() {
     );
     assert!(!port.ext.resuming);
     assert_eq!(port.ext.target_delay, 1024);
-    assert_eq!(drain(r), data);
+    assert_eq!(drain(&r), data);
 
     // A queue observation need not include backend-internal staging. With no
     // driver xrun, zero observed fill still continues without inserting silence.
@@ -301,8 +295,7 @@ fn resume_writes_the_first_buffer_without_an_xrun_hold() {
         data.len()
     );
     assert_eq!(port.ext.target_delay, 0);
-    assert_eq!(drain(r), data);
-    unsafe { libc::close(r) };
+    assert_eq!(drain(&r), data);
 }
 
 #[test]
@@ -409,7 +402,7 @@ fn retryable_zero_write_retains_the_entire_host_buffer() {
 
 #[test]
 fn sequence_reset_preserves_a_fatal_rebuild_latch() {
-    let (r, w) = pipe_pair(true, true);
+    let (_r, w) = pipe_pair(true, true);
     let mut port = test_port(w, 4096, 2048);
     port.rebuild_required = true;
     port.stream_wake = Some(StreamWake {
@@ -433,9 +426,6 @@ fn sequence_reset_preserves_a_fatal_rebuild_latch() {
     assert!(port.stream_wake.is_none());
     assert_eq!(port.ext.pending_buffer, None);
     assert_eq!(port.ext.pending_offset, 0);
-    unsafe {
-        libc::close(r);
-    }
 }
 
 #[test]
@@ -618,11 +608,10 @@ fn drained_resume_reprimes_and_writes_in_the_same_cycle() {
         data.len()
     );
     assert!(!port.ext.resuming);
-    let out = drain(r);
+    let out = drain(&r);
     assert_eq!(out.len(), 4096 + data.len());
     assert!(out[..4096].iter().all(|&b| b == 0));
     assert_eq!(&out[4096..], data);
-    unsafe { libc::close(r) };
 }
 
 // the underrun gate arms the recovery hold once per event: the driver
@@ -630,7 +619,7 @@ fn drained_resume_reprimes_and_writes_in_the_same_cycle() {
 // re-stamp it (odelay reads 0 on a pipe - a truly empty ring)
 #[test]
 fn underrun_detection_arms_the_hold_once() {
-    let (r, w) = pipe_pair(true, true);
+    let (_r, w) = pipe_pair(true, true);
     let mut port = test_port(w, 4096, 2048);
     port.dsp.write_silence(0); // the gate runs on a running channel
     port.config = Some(PortConfig {
@@ -678,7 +667,6 @@ fn underrun_detection_arms_the_hold_once() {
     );
     assert_eq!(port.ext.xrun_timestamp, 500_000);
     assert_eq!(port.pending_xrun, None);
-    unsafe { libc::close(r) };
 }
 
 // the follower fill snap: a level error past one period refills to target
@@ -693,7 +681,7 @@ fn fill_snap_refills_underfill_and_skips_overfill() {
     let (corr, skip) = follower_servo(&mut port, 1024, 8, 0);
     assert_eq!(corr, 1.0);
     assert!(!skip);
-    let out = drain(r);
+    let out = drain(&r);
     assert_eq!(out.len(), 4096 - 1024);
     assert!(out.iter().all(|&b| b == 0));
 
@@ -703,7 +691,7 @@ fn fill_snap_refills_underfill_and_skips_overfill() {
     let (corr, skip) = follower_servo(&mut port, 4096 + 2048 + 8, 8, 0);
     assert_eq!(corr, 1.0);
     assert!(skip);
-    assert!(drain(r).is_empty());
+    assert!(drain(&r).is_empty());
 
     // in-band error: no snap, the DLL absorbs it. With a negotiated
     // config the geometry latches and the DLL engages: the first update
@@ -737,8 +725,7 @@ fn fill_snap_refills_underfill_and_skips_overfill() {
     assert!(!skip);
     assert!((0.9..=1.1).contains(&corr));
     assert!(corr != 1.0, "the DLL never engaged");
-    assert!(drain(r).is_empty());
-    unsafe { libc::close(r) };
+    assert!(drain(&r).is_empty());
 }
 
 // the same-device follower's level correction snaps the same way, without
@@ -749,11 +736,11 @@ fn same_device_level_correct_snaps_the_fill() {
     let mut port = test_port(w, 4096, 2048);
 
     assert!(!level_correct(&mut port, 4096)); // on target: nothing to do
-    assert!(drain(r).is_empty());
+    assert!(drain(&r).is_empty());
     assert!(level_correct(&mut port, 4096 + 2049)); // overfill: drain a cycle
-    assert!(drain(r).is_empty());
+    assert!(drain(&r).is_empty());
     assert!(!level_correct(&mut port, 1024)); // underfill: refill to target
-    let out = drain(r);
+    let out = drain(&r);
     assert_eq!(out.len(), 4096 - 1024);
     assert!(out.iter().all(|&b| b == 0));
 
@@ -764,8 +751,7 @@ fn same_device_level_correct_snaps_the_fill() {
     port.ext.target_goal = 4096;
     assert!(!level_correct(&mut port, 1024));
     assert_eq!(port.ext.target_delay, 1024);
-    assert!(drain(r).is_empty());
-    unsafe { libc::close(r) };
+    assert!(drain(&r).is_empty());
 }
 
 // A live in-place retune recommits geometry without writing silence into the
@@ -787,7 +773,7 @@ fn retune_recommits_in_place_without_splicing_silence() {
         RetuneOutcome::Unchanged
     );
     assert_eq!(port.setup_period, 2048);
-    assert!(drain(r).is_empty());
+    assert!(drain(&r).is_empty());
 
     // Sustained: retune in place. A pipe cannot report queued bytes, so the
     // transition target starts at zero while the geometry goal is retained.
@@ -800,19 +786,18 @@ fn retune_recommits_in_place_without_splicing_silence() {
     assert_eq!(port.ext.target_goal, 5120); // fill_floor(4096, 1024) binds
     assert!(!port.ext.retune_pending);
     assert!(
-        drain(r).is_empty(),
+        drain(&r).is_empty(),
         "retuning a live stream must not insert silence"
     );
 
     // The target advances only a bounded amount ahead of real measured fill.
     settle_target(&mut port, 4096, 8);
     assert_eq!(port.ext.target_delay, 5120);
-    unsafe { libc::close(r) };
 }
 
 #[test]
 fn retune_target_stays_bounded_ahead_of_real_fill() {
-    let (r, w) = pipe_pair(true, true);
+    let (_r, w) = pipe_pair(true, true);
     let mut port = test_port(w, 4096, 4096);
     port.ext.target_goal = 16384;
 
@@ -822,7 +807,6 @@ fn retune_target_stays_bounded_ahead_of_real_fill() {
     assert_eq!(port.ext.target_delay, 5120); // no synthetic progress
     settle_target(&mut port, 4608, 8);
     assert_eq!(port.ext.target_delay, 5632); // follows accumulated real fill
-    unsafe { libc::close(r) };
 }
 
 #[test]
@@ -856,8 +840,7 @@ fn short_retune_write_keeps_its_seed_for_the_current_cycle() {
         retune_period(&mut port, period, 8, write_now, 0, &log),
         RetuneOutcome::Retuned
     );
-    assert!(drain(r).is_empty());
-    unsafe { libc::close(r) };
+    assert!(drain(&r).is_empty());
 }
 
 // A near-full live ring is left untouched by retune, so the current real
@@ -865,7 +848,7 @@ fn short_retune_write_keeps_its_seed_for_the_current_cycle() {
 #[test]
 fn retune_preserves_capacity_for_real_audio() {
     let (r, w) = pipe_pair(true, true);
-    let mut port = test_port(w, 4096, 2048);
+    let mut port = test_port(w.try_clone().unwrap(), 4096, 2048);
     port.dsp.write_silence(0); // a retuning channel is running
     port.ext.buffer_size = 16384;
     port.dsp.test_set_buffer_geometry(2048, 1024, 16384);
@@ -877,10 +860,10 @@ fn retune_preserves_capacity_for_real_audio() {
         retune_period(&mut port, 4096, 8, 4096, 0, &log),
         RetuneOutcome::Unchanged
     );
-    assert!(drain(r).is_empty());
+    assert!(drain(&r).is_empty());
 
-    let capacity = fill_pipe(w);
-    free_space(r, 1024);
+    let capacity = fill_pipe(&w);
+    free_space(&r, 1024);
 
     // Sustained: retune commits without consuming the remaining capacity.
     assert_eq!(
@@ -888,15 +871,14 @@ fn retune_preserves_capacity_for_real_audio() {
         RetuneOutcome::Retuned
     );
     assert_eq!(port.setup_period, 4096);
-    assert_eq!(drain(r).len(), capacity - 1024); // retune added nothing
+    assert_eq!(drain(&r).len(), capacity - 1024); // retune added nothing
 
     // Retuning consumed no capacity, so the real audio is accepted in full.
     let data = pattern(2048, 3);
     let n = port.dsp.write(&data);
     assert_eq!(n.bytes, 2048);
     assert_eq!(n.bytes % 8, 0);
-    assert_eq!(drain(r), data);
-    unsafe { libc::close(r) };
+    assert_eq!(drain(&r), data);
 }
 
 // A ring too small for the new period wants a stream suspend; the pipe-backed
@@ -921,8 +903,7 @@ fn retune_requests_rebuild_when_the_suspend_is_refused() {
     );
     assert_eq!(port.setup_period, 2048); // untouched; the rebuild replaces the device
     assert!(port.ext.retune_pending);
-    assert!(drain(r).is_empty());
-    unsafe { libc::close(r) };
+    assert!(drain(&r).is_empty());
 }
 
 // A healthy stream whose granted ring cannot hold the larger period can
@@ -930,7 +911,7 @@ fn retune_requests_rebuild_when_the_suspend_is_refused() {
 // the caller can prime the new geometry in the same process cycle.
 #[test]
 fn retune_reprime_discards_the_queue_and_resets_node_state() {
-    let (r, w) = pipe_pair(true, true);
+    let (_r, w) = pipe_pair(true, true);
     let mut port = test_port(w, 4096, 2048);
     port.dsp = FakeStream::new("fake://playback-reprime");
     port.config = Some(PortConfig {
@@ -995,7 +976,6 @@ fn retune_reprime_discards_the_queue_and_resets_node_state() {
     prime_playback(&mut port, 4096, 48_000, &FakeProperties::new(true), &log);
     assert!(port.dsp.is_running());
     assert_eq!(port.setup_period, 4096);
-    unsafe { libc::close(r) };
 }
 
 // A Start command makes the node runnable but does not trigger the OSS
@@ -1004,7 +984,7 @@ fn retune_reprime_discards_the_queue_and_resets_node_state() {
 // queue and xrun observations.
 #[test]
 fn first_start_cycle_retunes_before_prime_without_sampling_setup_state() {
-    let (r, w) = pipe_pair(true, true);
+    let (_r, w) = pipe_pair(true, true);
     let mut port = test_port(w, 4096, 2048);
     port.dsp = FakeStream::new("fake://first-start");
     port.config = Some(PortConfig {
@@ -1027,7 +1007,6 @@ fn first_start_cycle_retunes_before_prime_without_sampling_setup_state() {
     prime_playback(&mut port, 4096, 48_000, &FakeProperties::new(true), &log);
     assert!(port.dsp.is_running());
     assert_eq!(port.setup_period, 4096);
-    unsafe { libc::close(r) };
 }
 
 // zero-period geometry is never committed: setup_period == 0
@@ -1045,6 +1024,5 @@ fn zero_period_is_never_committed() {
     ));
     assert_eq!(port.setup_period, 2048); // untouched
     assert_eq!(port.ext.target_delay, 4096); // untouched
-    assert!(drain(r).is_empty());
-    unsafe { libc::close(r) };
+    assert!(drain(&r).is_empty());
 }

@@ -1,6 +1,7 @@
 //! Deterministic in-memory backend used by shared lifecycle tests.
 
 use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use super::*;
 use crate::spa::Log;
@@ -218,7 +219,7 @@ pub struct FakeStream {
     playback: VecDeque<u8>,
     capture: VecDeque<u8>,
     xruns: u32,
-    fd: Option<std::ffi::c_int>,
+    fd: Option<OwnedFd>,
     frame_stride: u32,
     test_period: u32,
     test_quantum: u32,
@@ -256,7 +257,7 @@ impl FakeStream {
     }
 
     #[cfg(test)]
-    pub fn test_on_fd(fd: std::ffi::c_int, frame_stride: u32) -> Self {
+    pub fn test_on_fd(fd: OwnedFd, frame_stride: u32) -> Self {
         let mut stream = Self::new("fake://test-fd");
         stream.fd = Some(fd);
         stream.frame_stride = frame_stride.max(1);
@@ -362,8 +363,8 @@ impl FakeStream {
             };
         }
         self.running = true;
-        if let Some(fd) = self.fd {
-            let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if let Some(fd) = &self.fd {
+            let count = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
             return if count < 0 {
                 WriteOutcome {
                     bytes: 0,
@@ -407,11 +408,11 @@ impl FakeStream {
             };
         }
         self.running = true;
-        if let Some(fd) = self.fd {
+        if let Some(fd) = &self.fd {
             while self.read_skip != 0 {
                 let mut scratch = [0u8; 64];
                 let len = (self.read_skip as usize).min(scratch.len());
-                let count = unsafe { libc::read(fd, scratch.as_mut_ptr().cast(), len) };
+                let count = unsafe { libc::read(fd.as_raw_fd(), scratch.as_mut_ptr().cast(), len) };
                 if count < 0 {
                     return ReadOutcome {
                         bytes: 0,
@@ -426,7 +427,8 @@ impl FakeStream {
                 }
                 self.read_skip -= count as u32;
             }
-            let count = unsafe { libc::read(fd, output.as_mut_ptr().cast(), output.len()) };
+            let count =
+                unsafe { libc::read(fd.as_raw_fd(), output.as_mut_ptr().cast(), output.len()) };
             return if count < 0 {
                 ReadOutcome {
                     bytes: 0,
@@ -521,9 +523,7 @@ impl FakeStream {
         self.detach();
         self.frame_off = 0;
         self.read_skip = 0;
-        if let Some(fd) = self.fd.take() {
-            unsafe { libc::close(fd) };
-        }
+        self.fd = None;
     }
 
     #[cfg(test)]
@@ -609,14 +609,6 @@ fn fake_playback_geometry(
         minimum_fill_bytes,
         required_capacity_bytes,
         delay_capped: target_goal_bytes < desired.max(minimum_fill_bytes),
-    }
-}
-
-impl Drop for FakeStream {
-    fn drop(&mut self) {
-        if let Some(fd) = self.fd.take() {
-            unsafe { libc::close(fd) };
-        }
     }
 }
 
@@ -1333,7 +1325,7 @@ mod tests {
         let mut stream = FakeStream::test_on_fd(read_fd, 8);
         let sequence = pattern(2_056, 3);
         assert_eq!(
-            unsafe { libc::write(write_fd, sequence.as_ptr().cast(), 2_046) },
+            unsafe { libc::write(write_fd.as_raw_fd(), sequence.as_ptr().cast(), 2_046) },
             2_046
         );
 
@@ -1344,7 +1336,13 @@ mod tests {
         assert_eq!(stream.read_skip, 2);
 
         assert_eq!(
-            unsafe { libc::write(write_fd, sequence.as_ptr().add(2_046).cast(), 10) },
+            unsafe {
+                libc::write(
+                    write_fd.as_raw_fd(),
+                    sequence.as_ptr().add(2_046).cast(),
+                    10,
+                )
+            },
             10
         );
         let second = stream.read(&mut output[..8]);
@@ -1352,7 +1350,6 @@ mod tests {
         assert_eq!(&output[..second.bytes], &sequence[2_048..]);
         assert_eq!(stream.read_skip, 0);
         stream.close();
-        unsafe { libc::close(write_fd) };
     }
 
     #[test]
@@ -1412,20 +1409,19 @@ mod tests {
     #[test]
     fn fd_playback_reports_backpressure_without_assuming_partial_write_size() {
         let (read_fd, write_fd) = pipe_pair(true, true);
+        assert!(fill_pipe(&write_fd) >= 512);
         let mut stream = FakeStream::test_on_fd(write_fd, 8);
-        assert!(fill_pipe(write_fd) >= 512);
 
         assert!(stream.write(&[0; 512]).would_block());
-        drain(read_fd);
+        drain(&read_fd);
 
         let data = pattern(512, 7);
         let written = stream.write(&data);
         assert_eq!(written.bytes, data.len());
         assert_eq!(written.status, IoStatus::Progress);
-        assert_eq!(drain(read_fd), data);
+        assert_eq!(drain(&read_fd), data);
 
         stream.close();
-        unsafe { libc::close(read_fd) };
     }
 
     #[test]

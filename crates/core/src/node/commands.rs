@@ -422,7 +422,7 @@ mod tests {
             0
         );
     }
-    fn test_port(fd: c_int) -> Port<SinkDir> {
+    fn test_port(fd: std::os::fd::OwnedFd) -> Port<SinkDir> {
         Port {
             config: None,
             buffers: vec![],
@@ -498,11 +498,7 @@ mod tests {
         assert!(port.rebuild_pending);
         assert_eq!(port.generation, 1);
         assert_eq!(retired.write(&[1; 8]).bytes, 8);
-        assert_eq!(backend::test_transport::drain(old_read), [1; 8]);
+        assert_eq!(backend::test_transport::drain(&old_read), [1; 8]);
         retired.close();
-
-        unsafe {
-            libc::close(old_read);
-        }
     }
 }
