@@ -15,12 +15,12 @@ unsafe extern "C" {
     fn fdevname_r(fd: c_int, buf: *mut libc::c_char, len: c_int) -> *mut libc::c_char;
 }
 
-pub(crate) struct LibcFd(OwnedFd);
+pub(crate) struct OssFd(OwnedFd);
 
-impl LibcFd {
-    pub(crate) fn open(path: &CStr, flags: c_int) -> Option<Self> {
-        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0) };
-        (fd != -1).then(|| unsafe { Self::from_raw(fd) })
+impl OssFd {
+    pub(crate) fn open(path: &CStr, flags: c_int) -> Result<Self, Errno> {
+        let fd = Errno::result(unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0) })?;
+        Ok(unsafe { Self::from_raw(fd) })
     }
 
     /// Take ownership of an existing descriptor.

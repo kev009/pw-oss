@@ -13,7 +13,7 @@ use super::devices::delivery_quantum;
 use super::event::OssWakeDriver;
 use super::identity::OssNodeProperties;
 use super::kernel::SOUND_FEATURES;
-use super::sys::LibcFd;
+use super::sys::OssFd;
 use crate::backend::{
     BufferLayout, CaptureBufferGeometry, CaptureBufferRequest, CaptureRetune, DeliveryQuantum,
     IoStatus, PauseOutcome, PlaybackBufferGeometry, PlaybackBufferRequest, PlaybackRetune,
@@ -86,7 +86,7 @@ fn playback_wake_threshold(buffer: WakeBufferState) -> u32 {
 // Classify the opened cdev once, before the stream is handed to the data
 // loop. A static path (including /dev/dsp) can resolve to a different
 // provider on its next open. CUSE readiness has no queue or xrun payload.
-fn device_wake_threshold(fd: &LibcFd, path: &str, playback: bool, log: &Log) -> Option<Cell<u32>> {
+fn device_wake_threshold(fd: &OssFd, path: &str, playback: bool, log: &Log) -> Option<Cell<u32>> {
     if !SOUND_FEATURES.enriched_kqueue {
         return None;
     }
@@ -126,7 +126,7 @@ fn install_wake_threshold(
 pub(crate) struct Dsp {
     path: CString,
     delivery_quantum: DeliveryQuantum,
-    fd: Option<LibcFd>,
+    fd: Option<OssFd>,
     state: DspState,
     needs_trigger: bool, // trigger-suspended: NOTRIGGER must be cleared on restart
     hw_caps: u32,        // best-effort per-open SNDCTL_DSP_GETCAPS snapshot
@@ -184,7 +184,7 @@ impl Dsp {
         self.hw_caps & PCM_CAP_VIRTUAL as u32 != 0
     }
 
-    fn descriptor(&self) -> &LibcFd {
+    fn descriptor(&self) -> &OssFd {
         self.fd
             .as_ref()
             .expect("an active DSP state owns its descriptor")
@@ -229,8 +229,7 @@ impl Dsp {
         // frame leaves a realignment tail which is consumed before the next
         // bounded read. CHN_F_NBIO is the hard guarantee that neither phase
         // can sleep in chn_read.
-        let fd =
-            LibcFd::open(&self.path, libc::O_RDONLY | libc::O_NONBLOCK).ok_or_else(Errno::last)?;
+        let fd = OssFd::open(&self.path, libc::O_RDONLY | libc::O_NONBLOCK)?;
 
         self.wake_threshold = device_wake_threshold(&fd, self.path(), false, log);
         self.fd = Some(fd);
@@ -640,7 +639,7 @@ impl Dsp {
             path: c"test-fd".to_owned(),
             delivery_quantum: DeliveryQuantum::unavailable(),
             // The test constructor takes ownership of this pipe endpoint.
-            fd: Some(unsafe { LibcFd::from_raw(fd) }),
+            fd: Some(unsafe { OssFd::from_raw(fd) }),
             state: DspState::Setup,
             needs_trigger: false,
             hw_caps: 0,
@@ -661,7 +660,7 @@ struct NativeWrite {
 pub(crate) struct DspWriter {
     path: String,
     delivery_quantum: DeliveryQuantum,
-    fd: Option<LibcFd>,
+    fd: Option<OssFd>,
     state: DspState,
     needs_trigger: bool,  // trigger-suspended: writes buffer until armed
     pause_shadowed: bool, // SILENCE saved bufsoft; Start must pair it with SKIP
@@ -844,7 +843,7 @@ impl DspWriter {
         self.hw_caps & PCM_CAP_VIRTUAL as u32 != 0
     }
 
-    fn descriptor(&self) -> &LibcFd {
+    fn descriptor(&self) -> &OssFd {
         self.fd
             .as_ref()
             .expect("an active DSP writer state owns its descriptor")
@@ -895,7 +894,7 @@ impl DspWriter {
     pub(crate) fn open(&mut self, log: &Log) -> Result<(), Errno> {
         assert_eq!(self.state, DspState::Closed);
         let path = CString::new(self.path.clone()).unwrap();
-        let fd = LibcFd::open(&path, libc::O_WRONLY | libc::O_NONBLOCK).ok_or_else(Errno::last)?;
+        let fd = OssFd::open(&path, libc::O_WRONLY | libc::O_NONBLOCK)?;
         self.wake_threshold = device_wake_threshold(&fd, self.path(), true, log);
         self.fd = Some(fd);
         self.state = DspState::Setup;
@@ -1531,7 +1530,7 @@ impl DspWriter {
             path: "test-fd".to_string(),
             delivery_quantum: DeliveryQuantum::unavailable(),
             // The test constructor takes ownership of the descriptor.
-            fd: Some(unsafe { LibcFd::from_raw(fd) }),
+            fd: Some(unsafe { OssFd::from_raw(fd) }),
             state: DspState::Setup,
             needs_trigger: false,
             pause_shadowed: false,
