@@ -9,6 +9,9 @@ repository.workspace = true
 description = "Backend-neutral SPA audio plugin machinery"
 publish = false
 
+[lints]
+workspace = true
+
 [features]
 test-support = []
 

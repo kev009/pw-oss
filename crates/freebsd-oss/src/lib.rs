@@ -1,20 +1,3 @@
-// the cdylib exports two symbols - spa_handle_factory_enum and the
-// spa_log_topic_enum registration below; everything else is crate-internal,
-// and pub items would otherwise be exempt from dead_code analysis
-#![warn(unreachable_pub)]
-// unsafe_op_in_unsafe_fn (warn-by-default on edition 2024) is honored: unsafe
-// fns wrap only their actual unsafe operations in narrow blocks, except for
-// short FFI trampolines and vtable-call wrappers whose whole body is the
-// unsafe surface.
-// mechanical-style clippy gates on top of the default set
-// (not unreadable_literal: the hex masks mirror sys/soundcard.h and grep
-// better without separators)
-#![warn(clippy::uninlined_format_args)]
-#![warn(clippy::semicolon_if_nothing_returned)]
-#![warn(clippy::match_same_arms)]
-#![warn(clippy::needless_pass_by_ref_mut)]
-#![warn(clippy::used_underscore_binding)]
-
 use libspa::sys::spa_handle_factory;
 use std::ffi::c_int;
 
