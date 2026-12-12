@@ -92,15 +92,8 @@ fn kernel_dsp_info(nvl: &NvList, devnode: &str, play: bool) -> Option<SndstatDsp
 
         let (mut exclusive, mut vchan_rate, mut bitperfect) = (None, 0, false);
         if let Some(p) = dev.nvlist(c"provider_info") {
-            // FreeBSD 14.5 and later report whether vchans are enabled.
-            // Older numeric entries count live vchans and can be zero even
-            // when enabled, so only a positive count is conclusive.
             let key = if play { c"pvchan" } else { c"rvchan" };
-            exclusive = match (p.boolean(key), p.number(key)) {
-                (Some(enabled), _) => Some(!enabled),
-                (None, Some(n)) if n > 0 => Some(false),
-                _ => None,
-            };
+            exclusive = p.boolean(key).map(|enabled| !enabled);
             vchan_rate = num(p, if play { c"pvchanrate" } else { c"rvchanrate" });
             bitperfect = p.boolean(c"bitperfect").unwrap_or(false);
         }
