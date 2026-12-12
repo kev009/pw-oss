@@ -21,9 +21,10 @@ use super::{
     Dsp, DspWriter, HotplugMonitor, OssNodeProperties, OssWakeDriver, RouteController, probe_caps,
 };
 use crate::backend::{
-    CaptureBufferRequest, CatalogChange, ConversionPath, CounterUpdate, IoStatus,
-    ObservationQuality, PlaybackBufferRequest, PlaybackRetune, RateSet, StreamCaps, StreamConfig,
-    StreamIdentity, StreamToken, StreamWakeState, WakeBufferState, WakeDriver, WakeEvent, XrunUnit,
+    BackendProperties, CaptureBufferRequest, CatalogChange, ConversionPath, CounterUpdate,
+    DeviceCatalog as _, IoStatus, ObservationQuality, PlaybackBufferRequest, PlaybackRetune,
+    RateSet, RouteController as _, StreamCaps, StreamConfig, StreamIdentity, StreamToken,
+    StreamWakeState, WakeBufferState, WakeDriver, WakeEvent, XrunUnit,
 };
 use crate::spa::Log;
 use libspa::sys::{

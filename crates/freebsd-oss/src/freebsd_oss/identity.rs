@@ -87,35 +87,6 @@ pub(crate) struct OssDeviceInit {
     user_device: Option<String>,
 }
 
-impl OssDeviceInit {
-    pub(crate) const fn missing_units_diagnostic() -> &'static str {
-        "api.freebsd-oss.pcm-devices should contain pcm device indexes"
-    }
-
-    pub(crate) const fn snapshot_diagnostic() -> &'static str {
-        "can't retrieve pcm device information"
-    }
-
-    pub(crate) fn parse(&mut self, key: &str, value: &str) {
-        match key {
-            USER_DEVICE => self.user_device = Some(value.to_string()),
-            PARENT_DEVICE => self.parent_name = Some(value.to_string()),
-            DEVICE_INDEXES => self
-                .units
-                .extend(value.split(',').filter_map(|part| part.parse::<u32>().ok())),
-            _ => {}
-        }
-    }
-
-    pub(crate) fn parent_name(&self) -> Option<&str> {
-        self.parent_name.as_deref()
-    }
-
-    pub(crate) fn units(&self) -> &[u32] {
-        &self.units
-    }
-}
-
 const FRAGMENT_DESCRIPTOR: BackendPropertyDescriptor = BackendPropertyDescriptor {
     key: FRAGMENT,
     description: "OSS fragment size (bytes, power of two, 0 = automatic)",
@@ -143,7 +114,31 @@ pub(crate) struct OssNodeProperties {
 }
 
 impl OssNodeProperties {
-    pub(crate) const fn new(playback: bool) -> Self {
+    fn set_init(&mut self, update: OssPropertyUpdate) {
+        self.apply(update);
+        self.fragment_default = self.fragment_bytes;
+        self.playback_delay_default = self.playback_delay_eighths;
+    }
+
+    pub(crate) const fn fragment_bytes(&self) -> u32 {
+        self.fragment_bytes
+    }
+
+    pub(crate) const fn playback_delay_eighths(&self) -> u32 {
+        self.playback_delay_eighths
+    }
+}
+
+pub(crate) struct OssNodeInit {
+    pub(crate) stream_path: Option<String>,
+    pub(crate) force_timer: bool,
+    pub(crate) properties: OssNodeProperties,
+}
+
+impl BackendProperties for OssNodeProperties {
+    type Update = OssPropertyUpdate;
+
+    fn new(playback: bool) -> Self {
         Self {
             playback,
             fragment_bytes: 0,
@@ -153,13 +148,7 @@ impl OssNodeProperties {
         }
     }
 
-    fn set_init(&mut self, update: OssPropertyUpdate) {
-        self.apply(update);
-        self.fragment_default = self.fragment_bytes;
-        self.playback_delay_default = self.playback_delay_eighths;
-    }
-
-    pub(crate) fn descriptors(&self) -> &'static [BackendPropertyDescriptor] {
+    fn descriptors(&self) -> &'static [BackendPropertyDescriptor] {
         if self.playback {
             &[PLAYBACK_DELAY_DESCRIPTOR, FRAGMENT_DESCRIPTOR]
         } else {
@@ -167,7 +156,7 @@ impl OssNodeProperties {
         }
     }
 
-    pub(crate) fn values(&self) -> Vec<(&'static str, u32)> {
+    fn values(&self) -> Vec<(&'static str, u32)> {
         if self.playback {
             vec![
                 (PLAYBACK_DELAY, self.playback_delay_eighths),
@@ -178,7 +167,7 @@ impl OssNodeProperties {
         }
     }
 
-    pub(crate) fn decode_params(value: &libspa::pod::Value) -> Vec<OssPropertyUpdate> {
+    fn decode_params(value: &libspa::pod::Value) -> Vec<OssPropertyUpdate> {
         use libspa::pod::Value;
         let Value::Struct(values) = value else {
             return Vec::new();
@@ -202,7 +191,7 @@ impl OssNodeProperties {
         playback_delay.into_iter().chain(fragment).collect()
     }
 
-    pub(crate) fn apply(&mut self, update: OssPropertyUpdate) -> bool {
+    fn apply(&mut self, update: OssPropertyUpdate) -> bool {
         match update {
             OssPropertyUpdate::Fragment(value) => {
                 let value = super::buffer::normalize_fragment(value);
@@ -220,7 +209,7 @@ impl OssNodeProperties {
         }
     }
 
-    pub(crate) fn reset(&mut self) -> bool {
+    fn reset(&mut self) -> bool {
         let reset = Self {
             playback: self.playback,
             fragment_bytes: self.fragment_default,
@@ -232,57 +221,22 @@ impl OssNodeProperties {
         *self = reset;
         changed
     }
-
-    pub(crate) const fn fragment_bytes(&self) -> u32 {
-        self.fragment_bytes
-    }
-
-    pub(crate) const fn playback_delay_eighths(&self) -> u32 {
-        self.playback_delay_eighths
-    }
-}
-
-pub(crate) struct OssNodeInit {
-    pub(crate) stream_path: Option<String>,
-    pub(crate) force_timer: bool,
-    pub(crate) properties: OssNodeProperties,
-}
-
-impl BackendProperties for OssNodeProperties {
-    type Update = OssPropertyUpdate;
-
-    fn new(playback: bool) -> Self {
-        Self::new(playback)
-    }
-
-    fn descriptors(&self) -> &'static [BackendPropertyDescriptor] {
-        self.descriptors()
-    }
-
-    fn values(&self) -> Vec<(&'static str, u32)> {
-        self.values()
-    }
-
-    fn decode_params(value: &libspa::pod::Value) -> Vec<Self::Update> {
-        Self::decode_params(value)
-    }
-
-    fn apply(&mut self, update: Self::Update) -> bool {
-        self.apply(update)
-    }
-
-    fn reset(&mut self) -> bool {
-        self.reset()
-    }
 }
 
 impl DeviceInit for OssDeviceInit {
     fn parse(&mut self, key: &str, value: &str) {
-        self.parse(key, value);
+        match key {
+            USER_DEVICE => self.user_device = Some(value.to_string()),
+            PARENT_DEVICE => self.parent_name = Some(value.to_string()),
+            DEVICE_INDEXES => self
+                .units
+                .extend(value.split(',').filter_map(|part| part.parse::<u32>().ok())),
+            _ => {}
+        }
     }
 
     fn parent_name(&self) -> Option<&str> {
-        self.parent_name()
+        self.parent_name.as_deref()
     }
 
     fn is_complete(&self) -> bool {
@@ -296,15 +250,15 @@ impl DeviceInit for OssDeviceInit {
         if let Some(name) = &self.user_device {
             return Some(super::user_device::UserDevice::lookup(name)?.snapshot());
         }
-        super::devices::device_snapshot(self.units())
+        super::devices::device_snapshot(&self.units)
     }
 
     fn missing_selector_diagnostic() -> &'static str {
-        Self::missing_units_diagnostic()
+        "api.freebsd-oss.pcm-devices should contain pcm device indexes"
     }
 
     fn snapshot_diagnostic() -> &'static str {
-        Self::snapshot_diagnostic()
+        "can't retrieve pcm device information"
     }
 }
 
@@ -312,28 +266,6 @@ impl NodeInit for OssNodeInit {
     type Properties = OssNodeProperties;
 
     fn new(playback: bool) -> Self {
-        Self::new(playback)
-    }
-
-    fn force_timer_key() -> Option<&'static str> {
-        Some(FORCE_TIMER)
-    }
-
-    fn parse(&mut self, key: &str, value: &str) -> InitItemResult {
-        self.parse(key, value)
-    }
-
-    fn into_values(self) -> NodeInitValues<Self::Properties> {
-        NodeInitValues {
-            stream_path: self.stream_path,
-            force_timer: self.force_timer,
-            properties: self.properties,
-        }
-    }
-}
-
-impl OssNodeInit {
-    pub(crate) const fn new(playback: bool) -> Self {
         Self {
             stream_path: None,
             force_timer: false,
@@ -341,7 +273,11 @@ impl OssNodeInit {
         }
     }
 
-    pub(crate) fn parse(&mut self, key: &str, value: &str) -> InitItemResult {
+    fn force_timer_key() -> Option<&'static str> {
+        Some(FORCE_TIMER)
+    }
+
+    fn parse(&mut self, key: &str, value: &str) -> InitItemResult {
         if key == STREAM_PATH {
             self.stream_path = Some(value.to_string());
             InitItemResult::Handled
@@ -366,6 +302,14 @@ impl OssNodeInit {
             InitItemResult::Handled
         } else {
             InitItemResult::Unknown
+        }
+    }
+
+    fn into_values(self) -> NodeInitValues<Self::Properties> {
+        NodeInitValues {
+            stream_path: self.stream_path,
+            force_timer: self.force_timer,
+            properties: self.properties,
         }
     }
 }
@@ -402,6 +346,7 @@ pub(crate) fn clock_name(stream_path: &str) -> CString {
 
 #[cfg(test)]
 mod tests {
+    use crate::backend::{BackendProperties, DeviceInit};
     use libspa::pod::Value;
 
     #[test]
@@ -430,7 +375,7 @@ mod tests {
         assert_eq!(super::PLAYBACK_DELAY, "oss.delay");
         assert_eq!(super::FRAGMENT, "oss.fragment");
         assert_eq!(
-            super::OssDeviceInit::missing_units_diagnostic(),
+            super::OssDeviceInit::missing_selector_diagnostic(),
             "api.freebsd-oss.pcm-devices should contain pcm device indexes"
         );
         assert_eq!(
