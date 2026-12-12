@@ -18,8 +18,7 @@ use super::devices::{
 };
 use super::identity::DEVICE_INDEXES;
 use super::{
-    Dsp, DspWriter, HotplugMonitor, OssNodeProperties, OssWakeDriver, RouteController,
-    enriched_sound_kqueue_available, probe_caps,
+    Dsp, DspWriter, HotplugMonitor, OssNodeProperties, OssWakeDriver, RouteController, probe_caps,
 };
 use crate::backend::{
     CaptureBufferRequest, CatalogChange, ConversionPath, CounterUpdate, IoStatus,
@@ -297,7 +296,7 @@ fn wait_for_event(driver: &OssWakeDriver, timeout: Duration) -> WakeEvent {
 }
 
 fn assert_expected_wake_mode() -> bool {
-    let enriched = enriched_sound_kqueue_available();
+    let enriched = super::kernel::SOUND_FEATURES.enriched_kqueue;
     if let Ok(expected) = std::env::var("PW_OSS_EXPECT_ENRICHED_KQUEUE") {
         let expected = match expected.as_str() {
             "0" => false,
@@ -743,9 +742,7 @@ fn native_snd_dummy_high_rate_buffer_capacity() {
         "snd_dummy at 192 kHz: published limit {limit}, requested {requested}, granted {granted}"
     );
 
-    let osreldate = super::sys::SysctlReader::new()
-        .read_u32("kern.osreldate")
-        .unwrap();
+    let osreldate = super::sys::read_sysctl_u32("kern.osreldate").unwrap();
     // Some stable/CURRENT snapshots gained larger rings without an
     // osreldate bump. A conservative published limit is valid there.
     if matches!(osreldate, 1_501_501 | 1_600_019) {

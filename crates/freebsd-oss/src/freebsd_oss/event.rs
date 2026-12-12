@@ -11,15 +11,8 @@ use crate::backend::{
 };
 
 use super::devices::DeviceCatalog;
-use super::sys::{DevdSocket, LibcFd, SysctlReader};
+use super::sys::{DevdSocket, LibcFd};
 
-// The enriched sound kevent payload landed in main while osreldate was
-// 1600018 and was merged to stable/15 at 1501501, but both values predate
-// the changes on their branches. 15.2-RELEASE and 1600019-CURRENT are the
-// first osreldates that unambiguously include ready frames and xrun counts.
-const ENRICHED_SOUND_KQUEUE_15_2_OSREL: u32 = 1_502_000;
-const FREEBSD_16_BASE_OSREL: u32 = 1_600_000;
-const ENRICHED_SOUND_KQUEUE_16_OSREL: u32 = 1_600_019;
 const TIMER_IDENT: libc::uintptr_t = 1;
 const DEVD_RETRY_TIMER_IDENT: libc::uintptr_t = 2;
 const REGISTRATION_TIMER_IDENT: libc::uintptr_t = 3;
@@ -27,17 +20,6 @@ const REGISTRATION_RETRY_MS: i64 = 250;
 const REGISTRATION_RETRIES: u8 = 8;
 const DEVD_RETRY_MIN_MS: u32 = 1_000;
 const DEVD_RETRY_MAX_MS: u32 = 30_000;
-
-pub(crate) fn enriched_sound_kqueue_available() -> bool {
-    SysctlReader::new()
-        .read_u32("kern.osreldate")
-        .is_ok_and(enriched_sound_kqueue_osrel)
-}
-
-fn enriched_sound_kqueue_osrel(version: u32) -> bool {
-    (ENRICHED_SOUND_KQUEUE_15_2_OSREL..FREEBSD_16_BASE_OSREL).contains(&version)
-        || version >= ENRICHED_SOUND_KQUEUE_16_OSREL
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RegisteredStream {
@@ -1002,15 +984,6 @@ mod tests {
         let current = registered(42, libc::EVFILT_WRITE, 13);
         let stale = kevent(42, libc::EVFILT_WRITE, 0, 0, 8192, 12);
         assert_eq!(decode_event(stale, Some(current)), Ok(None));
-    }
-
-    #[test]
-    fn enriched_events_require_an_unambiguous_osrel() {
-        assert!(!enriched_sound_kqueue_osrel(1_501_501));
-        assert!(enriched_sound_kqueue_osrel(1_502_000));
-        assert!(enriched_sound_kqueue_osrel(1_599_999));
-        assert!(!enriched_sound_kqueue_osrel(1_600_018));
-        assert!(enriched_sound_kqueue_osrel(1_600_019));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use nix::errno::Errno;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 
-use super::sys::{IoctlPod, SysctlReader, ioctl_int, ioctl_read, ioctl_value, ioctl_zeroed};
+use super::sys::{IoctlPod, ioctl_int, ioctl_read, ioctl_value, ioctl_zeroed, read_sysctl_u32};
 
 pub(crate) const AFMT_MU_LAW: u32 = 0x00000001;
 pub(crate) const AFMT_A_LAW: u32 = 0x00000002;
@@ -146,8 +146,7 @@ pub(super) enum DspState {
 pub(super) const FEEDER_RATE_ROUND_DEFAULT: u32 = 25;
 
 pub(crate) fn feeder_rate_round() -> u32 {
-    SysctlReader::new()
-        .read_u32("hw.snd.feeder_rate_round")
+    read_sysctl_u32("hw.snd.feeder_rate_round")
         .unwrap_or(FEEDER_RATE_ROUND_DEFAULT)
         .min(500)
 }

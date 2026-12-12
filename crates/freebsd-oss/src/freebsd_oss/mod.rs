@@ -5,6 +5,7 @@ mod devices;
 mod dsp;
 mod event;
 mod identity;
+mod kernel;
 mod mixer;
 #[cfg(test)]
 mod native_tests;
@@ -20,7 +21,7 @@ pub(crate) use backend::{fallback_caps, validate_config};
 use buffer::MIN_BUFFER_BYTES;
 pub(crate) use devices::{DeviceCatalog, probe_caps};
 pub(crate) use dsp::{Dsp, DspWriter};
-pub(crate) use event::{HotplugMonitor, OssWakeDriver, enriched_sound_kqueue_available};
+pub(crate) use event::{HotplugMonitor, OssWakeDriver};
 pub(crate) use identity::{
     DEVICE_API, DEVICE_FACTORY_NAME, DEVICE_LOG_TOPIC, DIAGNOSTIC_TAG, MONITOR_FACTORY_NAME,
     MONITOR_LOG_TOPIC, OssDeviceInit, OssNodeInit, OssNodeProperties, REBUILD_THREAD_PREFIX,

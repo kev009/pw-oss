@@ -624,7 +624,7 @@ fn list_audio_devices(indexes: &[u32]) -> Vec<PcmDevice> {
             });
             let (play, rec) = match from_nv {
                 Some(dirs) => dirs,
-                None => match sysctl.read_u32(format!("dev.pcm.{index}.mode")) {
+                None => match super::sys::read_sysctl_u32(format!("dev.pcm.{index}.mode")) {
                     Ok(mode) => (mode & 2 != 0, mode & 4 != 0),
                     Err(_) => (false, false),
                 },

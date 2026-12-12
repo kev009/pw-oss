@@ -195,12 +195,12 @@ impl SysctlReader {
         }
         Ok(String::from_utf8_lossy(bytes).to_string())
     }
+}
 
-    pub(crate) fn read_u32<T: Into<SysctlName>>(&self, name: T) -> Result<u32, Errno> {
-        let SysctlName(name) = name.into();
-        let mut value: u32 = 0;
-        let mut len = size_of::<u32>();
-        unsafe { sysctl_read(&name, std::ptr::from_mut(&mut value).cast(), &mut len) }?;
-        Ok(value)
-    }
+pub(crate) fn read_sysctl_u32<T: Into<SysctlName>>(name: T) -> Result<u32, Errno> {
+    let SysctlName(name) = name.into();
+    let mut value: u32 = 0;
+    let mut len = size_of::<u32>();
+    unsafe { sysctl_read(&name, std::ptr::from_mut(&mut value).cast(), &mut len) }?;
+    Ok(value)
 }

@@ -115,7 +115,9 @@ fn configure_outcome(
                 .min(u64::from(u32::MAX)) as u32,
         )
     };
-    let capacity = super::buffer::BUFFER_LIMITS.capacity(actual_config.stride, actual_config.rate);
+    let capacity = super::kernel::SOUND_FEATURES
+        .buffer_limits
+        .capacity(actual_config.stride, actual_config.rate);
     let buffer_constraints = BufferConstraints {
         capacity_limit_bytes: Some(capacity),
         quantum_cap_frames: super::buffer::advertised_quantum_cap_frames(
@@ -444,7 +446,7 @@ impl StreamLifecycle for Dsp {
         self.supports_device_wake()
     }
     fn wake_available() -> bool {
-        super::enriched_sound_kqueue_available()
+        super::kernel::SOUND_FEATURES.enriched_kqueue
     }
     fn new_wake_driver() -> Result<Self::WakeDriver, WakeError> {
         super::OssWakeDriver::new()
@@ -487,7 +489,7 @@ impl StreamLifecycle for DspWriter {
         self.supports_device_wake()
     }
     fn wake_available() -> bool {
-        super::enriched_sound_kqueue_available()
+        super::kernel::SOUND_FEATURES.enriched_kqueue
     }
     fn new_wake_driver() -> Result<Self::WakeDriver, WakeError> {
         super::OssWakeDriver::new()

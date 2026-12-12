@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use super::abi::*;
 use super::buffer::{
-    BUFFER_LIMITS, MIN_BUFFER_BYTES, capture_applied_geometry, capture_buffer_plan,
-    playback_applied_geometry, playback_buffer_plan, playback_retuned_geometry,
+    MIN_BUFFER_BYTES, capture_applied_geometry, capture_buffer_plan, playback_applied_geometry,
+    playback_buffer_plan, playback_retuned_geometry,
 };
 use super::devices::delivery_quantum;
 use super::event::OssWakeDriver;
 use super::identity::OssNodeProperties;
+use super::kernel::SOUND_FEATURES;
 use super::sys::LibcFd;
 use crate::backend::{
     BufferLayout, CaptureBufferGeometry, CaptureBufferRequest, CaptureRetune, DeliveryQuantum,
@@ -86,7 +87,7 @@ fn playback_wake_threshold(buffer: WakeBufferState) -> u32 {
 // loop. A static path (including /dev/dsp) can resolve to a different
 // provider on its next open. CUSE readiness has no queue or xrun payload.
 fn device_wake_threshold(fd: &LibcFd, path: &str, playback: bool, log: &Log) -> Option<Cell<u32>> {
-    if !super::enriched_sound_kqueue_available() {
+    if !SOUND_FEATURES.enriched_kqueue {
         return None;
     }
     let name = fd.device_name();
@@ -367,7 +368,7 @@ impl Dsp {
         }
         // The planner applies the format/rate policy; retain the kernel's
         // absolute bounds at the ioctl boundary.
-        let ring = ring.clamp(MIN_BUFFER_BYTES, BUFFER_LIMITS.max_bytes);
+        let ring = ring.clamp(MIN_BUFFER_BYTES, SOUND_FEATURES.buffer_limits.max_bytes);
         if fragment == 0 {
             set_fragment(self.raw_fd(), (ring >> 10).min(u16::MAX as u32) as u16, 10);
         // 1 KiB fragments
@@ -1061,7 +1062,8 @@ impl DspWriter {
             // Keep the request explicit at 65535 instead of encoding that
             // special value; chn_resizebuf rounds it to 65536 and grants the
             // same 4 MiB ring for 64-byte fragments.
-            let max_count = BUFFER_LIMITS
+            let max_count = SOUND_FEATURES
+                .buffer_limits
                 .max_bytes
                 .checked_div(fragment)
                 .unwrap_or(2)
