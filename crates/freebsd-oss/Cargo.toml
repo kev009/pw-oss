@@ -9,6 +9,9 @@ repository.workspace = true
 description = "FreeBSD OSS sound input/output plugin for PipeWire"
 publish = false
 
+[lints]
+workspace = true
+
 [lib]
 # preserves the libspa_freebsd_oss.so filename
 name = "spa_freebsd_oss"
