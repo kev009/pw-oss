@@ -55,8 +55,10 @@ fn measured_overruns<B: backend::Backend>(port: &mut Port<SourceDir<B>>) -> back
 pub(super) fn fill_silence<B: backend::Backend>(port: &Port<SourceDir<B>>, output: &mut [u8]) {
     port.config
         .as_ref()
-        .map(PortConfig::silence_pattern)
-        .unwrap_or_else(|| backend::SilencePattern::zero(1))
+        .map_or_else(
+            || backend::SilencePattern::zero(1),
+            PortConfig::silence_pattern,
+        )
         .fill(output);
 }
 

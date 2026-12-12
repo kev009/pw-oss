@@ -454,10 +454,7 @@ unsafe extern "C" fn init<B: backend::Backend>(
             loop_: std::ptr::null_mut(),
             func: Some(on_hotplug_event::<B>),
             data: state.cast::<c_void>(),
-            fd: hotplug_monitor
-                .as_ref()
-                .map(|monitor| monitor.fd())
-                .unwrap_or(-1),
+            fd: hotplug_monitor.as_ref().map_or(-1, |monitor| monitor.fd()),
             mask: SPA_IO_IN,
             rmask: 0,
             priv_: std::ptr::null_mut(),

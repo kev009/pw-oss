@@ -506,14 +506,13 @@ pub(super) unsafe fn port_set_param_inner<D: Direction>(
                 }
             };
             // emit even on failure: the flags derive from the (now cleared) config
-            let rate = match data.query(move |data| {
+            let Some(rate) = data.query(move |data| {
                 data.ports[port_id as usize]
                     .config
                     .as_ref()
                     .map(|config| config.rate)
-            }) {
-                Some(rate) => rate,
-                None => return -libc::EIO,
+            }) else {
+                return -libc::EIO;
             };
             publish_format_state(state, rate);
             res

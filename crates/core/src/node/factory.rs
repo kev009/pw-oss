@@ -325,7 +325,7 @@ pub(crate) unsafe extern "C" fn init<D: Direction>(
                     log: log.clone(),
                 },
                 main: MainState {
-                    events: events.clone(),
+                    events,
                     data_loop,
                     log: log.clone(),
                     stream_path: stream_path.clone(),
