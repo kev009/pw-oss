@@ -460,6 +460,33 @@ struct PcmDevice {
     rec: bool,
 }
 
+// usb_devinfo() omits the class field for vendor-specific devices.
+fn usb_product_name(desc: &str) -> Option<&str> {
+    let (prefix, address) = desc.rsplit_once(", addr ")?;
+    let (name, revisions) = prefix.rsplit_once(", rev ")?;
+    let (usb, device) = revisions.split_once('/')?;
+    let valid_revision = |rev: &str| {
+        rev.split_once('.').is_some_and(|(major, minor)| {
+            !major.is_empty()
+                && major.bytes().all(|b| b.is_ascii_hexdigit())
+                && minor.len() == 2
+                && minor.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !decimal(address) || !valid_revision(usb) || !valid_revision(device) {
+        return None;
+    }
+    if let Some((product, class)) = name.rsplit_once(", class ")
+        && let Some((class, subclass)) = class.split_once('/')
+        && decimal(class)
+        && decimal(subclass)
+    {
+        return Some(product);
+    }
+    Some(name)
+}
+
 pub(crate) fn read_pcm_device_description(sysctl: &mut SysctlReader, index: u32) -> Option<String> {
     let parent = sysctl
         .read_string(format!("dev.pcm.{index}.%parent"), 1024)
@@ -468,14 +495,7 @@ pub(crate) fn read_pcm_device_description(sysctl: &mut SysctlReader, index: u32)
         && let Ok(unit) = unit_str.parse::<u32>()
         && let Ok(desc) = sysctl.read_string(format!("dev.uaudio.{unit}.%desc"), 1024)
     {
-        // let's get rid of ", class %d/%d, rev %x.%02x/%x.%02x, addr %d" suffix
-        if let Some(groups) =
-            regex::regex!(r"^(.*?), class \d+/\d+, rev [^\s]+, addr \d$").captures(&desc)
-            && let Some(prefix) = groups.get(1)
-        {
-            return Some(prefix.as_str().to_string());
-        }
-        return Some(desc);
+        return Some(usb_product_name(&desc).unwrap_or(&desc).to_owned());
     }
 
     sysctl
@@ -1009,6 +1029,27 @@ mod tests {
         };
         assert_eq!(exclusive_rate_fallback(&info, vec![]), [44_100, 192_000]);
         assert_eq!(exclusive_rate_fallback(&info, vec![96_000]), [96_000]);
+    }
+
+    #[test]
+    fn usb_description_keeps_the_product_and_trims_kernel_fields() {
+        for addr in [1, 12, 127] {
+            for class in ["", ", class 0/16"] {
+                let desc = format!("Acme, class compliant DAC{class}, rev 2.00/a.1f, addr {addr}");
+                assert_eq!(
+                    super::usb_product_name(&desc),
+                    Some("Acme, class compliant DAC")
+                );
+            }
+        }
+        for desc in [
+            "Acme DAC",
+            "Acme, rev 2.00/1.00, addr ",
+            "Acme, rev special, addr 12",
+            "Acme, rev 2.00/1.00, addr 12x",
+        ] {
+            assert_eq!(super::usb_product_name(desc), None);
+        }
     }
 
     #[test]

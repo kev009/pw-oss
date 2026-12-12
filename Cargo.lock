@@ -402,7 +402,6 @@ dependencies = [
  "libc",
  "libspa",
  "nix",
- "regex",
  "spa-kitchen-sink-core",
  "uds",
 ]

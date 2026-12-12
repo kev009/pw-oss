@@ -18,7 +18,6 @@ crate-type = ["cdylib"]
 libc.workspace = true
 libspa.workspace = true
 nix.workspace = true
-regex.workspace = true
 spa-kitchen-sink-core = { path = "../core" }
 uds.workspace = true
 

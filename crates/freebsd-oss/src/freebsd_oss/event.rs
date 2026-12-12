@@ -384,11 +384,17 @@ fn decode_catalog_signal(line: &str) -> Option<CatalogSignal> {
         }
         _ => {}
     }
-    let groups = regex::regex!(r"^([\+-])((?:pcm|uaudio)\d+)").captures(line)?;
-    if groups.get(1)?.as_str() == "-" {
-        Some(CatalogSignal::Detached(groups.get(2)?.as_str().to_string()))
-    } else {
-        Some(CatalogSignal::Attached)
+    let (sign, name) = line.split_ascii_whitespace().next()?.split_at_checked(1)?;
+    let unit = name
+        .strip_prefix("pcm")
+        .or_else(|| name.strip_prefix("uaudio"))?;
+    if unit.is_empty() || !unit.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match sign {
+        "+" => Some(CatalogSignal::Attached),
+        "-" => Some(CatalogSignal::Detached(name.into())),
+        _ => None,
     }
 }
 
@@ -398,9 +404,17 @@ fn decode_catalog_signal(line: &str) -> Option<CatalogSignal> {
 // are indistinguishable. The mixer policy therefore treats it solely as an
 // immediate route-poll nudge; route availability remains unchanged.
 fn decode_mixer_event(line: &str) -> Option<u32> {
-    regex::regex!(r"^!system=SND subsystem=CONN type=(?:IN|OUT) cdev=dsp([0-9]+)")
-        .captures(line)
-        .and_then(|groups| groups[1].parse::<u32>().ok())
+    let mut fields = line.split_ascii_whitespace();
+    match (fields.next()?, fields.next()?, fields.next()?) {
+        ("!system=SND", "subsystem=CONN", "type=IN" | "type=OUT") => {
+            let unit = fields.next()?.strip_prefix("cdev=dsp")?;
+            if !unit.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            unit.parse().ok()
+        }
+        _ => None,
+    }
 }
 
 fn take_retry_delay(delay_ms: &mut u32) -> u32 {
@@ -704,7 +718,9 @@ mod tests {
             decode_catalog_signal("+pcm7 at uaudio3"),
             Some(CatalogSignal::Attached)
         );
-        assert_eq!(decode_catalog_signal("!system=USB"), None);
+        for line in ["!system=USB", "+pcm", "-pcm12x", "+uaudio١", "- pcm7"] {
+            assert_eq!(decode_catalog_signal(line), None);
+        }
         assert_eq!(
             decode_catalog_signal("!system=DEVFS subsystem=CDEV type=CREATE cdev=dsp.bose"),
             Some(CatalogSignal::NamedCreate("dsp.bose".into()))
@@ -726,6 +742,16 @@ mod tests {
             decode_mixer_event("!system=SND subsystem=CONN type=OUT cdev=dsp12"),
             Some(12)
         );
+        assert_eq!(
+            decode_mixer_event("!system=SND subsystem=CONN type=IN cdev=dsp0\n"),
+            Some(0)
+        );
+        for name in ["dsp", "dsp12foo", "dsp+12", "dsp4294967296", "dsp.bose"] {
+            assert_eq!(
+                decode_mixer_event(&format!("!system=SND subsystem=CONN type=IN cdev={name}")),
+                None
+            );
+        }
         assert_eq!(
             decode_mixer_event("!system=SND subsystem=CONN type=NODEV"),
             None
