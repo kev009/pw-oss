@@ -523,7 +523,7 @@ mod tests {
         );
     }
 
-    fn test_port(fd: c_int) -> Port<SinkDir> {
+    fn test_port(fd: std::os::fd::OwnedFd) -> Port<SinkDir> {
         Port {
             config: None,
             buffers: vec![],
@@ -566,7 +566,7 @@ mod tests {
     // faults - buffer_id and the block layout come from the peer
     #[test]
     fn valid_data_block_admits_only_a_usable_memptr_block() {
-        let (r, w) = backend::test_transport::pipe_pair(true, true);
+        let (_r, w) = backend::test_transport::pipe_pair(true, true);
         let mut port = test_port(w);
         let log = Log::test_null();
         let mut payload = [0u8; 64];
@@ -655,7 +655,5 @@ mod tests {
         data.type_ = SPA_DATA_MemFd;
         port.buffers = vec![&mut buffer];
         assert!(unsafe { valid_data_block(&port, 0, &log) }.is_none());
-
-        unsafe { libc::close(r) };
     }
 }

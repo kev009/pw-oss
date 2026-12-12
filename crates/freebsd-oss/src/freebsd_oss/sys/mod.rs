@@ -17,19 +17,17 @@ unsafe extern "C" {
 
 pub(crate) struct OssFd(OwnedFd);
 
+#[cfg(test)]
+impl From<OwnedFd> for OssFd {
+    fn from(fd: OwnedFd) -> Self {
+        Self(fd)
+    }
+}
+
 impl OssFd {
     pub(crate) fn open(path: &CStr, flags: c_int) -> Result<Self, Errno> {
         let fd = Errno::result(unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0) })?;
-        Ok(unsafe { Self::from_raw(fd) })
-    }
-
-    /// Take ownership of an existing descriptor.
-    ///
-    /// # Safety
-    /// `fd` must be open and exclusively transferred to the returned owner.
-    pub(crate) unsafe fn from_raw(fd: RawFd) -> Self {
-        assert!(fd >= 0);
-        Self(unsafe { OwnedFd::from_raw_fd(fd) })
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     pub(crate) fn raw(&self) -> RawFd {
@@ -71,7 +69,7 @@ impl OssFd {
 
     pub(crate) fn kqueue() -> Result<Self, Errno> {
         let fd = Errno::result(unsafe { kqueue1(libc::O_CLOEXEC) })?;
-        Ok(unsafe { Self::from_raw(fd) })
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 }
 

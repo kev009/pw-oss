@@ -13,7 +13,7 @@ use super::super::{
     NodeShared, Port, PortConfig, RateLimit, RebuildContext, RebuildWork, RebuildWorkSlot,
     queue_port_rebuild, take_polled_xruns, wake_queue_fill,
 };
-use std::ffi::c_int;
+use std::os::fd::AsRawFd;
 
 type SourceDir = GenericSourceDir<FakeBackend>;
 
@@ -28,7 +28,7 @@ fn exact_xruns(events: u32) -> backend::XrunDelta {
 // A Port on a pipe-backed device: the pipe provides byte-exact capture
 // accounting but no queue/capacity report, so phase helpers receive queued
 // fill explicitly, as their callers do.
-fn test_port(read_fd: c_int, period: u32, read_peak: u32) -> Port<SourceDir> {
+fn test_port(read_fd: std::os::fd::OwnedFd, period: u32, read_peak: u32) -> Port<SourceDir> {
     Port {
         config: None,
         buffers: vec![],
@@ -66,7 +66,10 @@ fn bounded_read_caps_catchup_and_pads_late_cycles() {
 
     // backlog past the peak: one period plus the excess is drained, no more
     let s = pattern(4096, 4);
-    assert_eq!(unsafe { libc::write(w, s.as_ptr().cast(), 4096) }, 4096);
+    assert_eq!(
+        unsafe { libc::write(w.as_raw_fd(), s.as_ptr().cast(), 4096) },
+        4096
+    );
     let n = bounded_read(&mut port, 4096, &mut buf, 8);
     assert_eq!(n, 1024 + (4096 - 2048));
     assert_eq!(&buf[..n as usize], &s[..n as usize]);
@@ -76,7 +79,6 @@ fn bounded_read_caps_catchup_and_pads_late_cycles() {
     let n = bounded_read(&mut port, 0, &mut buf, 8);
     assert_eq!(n, 1024);
     assert!(buf[..1024].iter().all(|&b| b == 0));
-    unsafe { libc::close(w) };
 }
 
 #[test]
@@ -92,7 +94,7 @@ fn disconnected_capture_transport_queues_a_rebuild() {
         stride: 8,
     });
     let mut buffer = vec![0xaau8; 1_024];
-    unsafe { libc::close(w) };
+    drop(w);
 
     assert_eq!(bounded_read(&mut port, 1_024, &mut buffer, 8), 1_024);
     assert!(port.rebuild_required);
@@ -120,7 +122,7 @@ fn disconnected_capture_transport_queues_a_rebuild() {
 
 #[test]
 fn capture_wake_uses_ready_bytes_without_rounding_to_frames() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 1024, 2048);
     port.stream_wake = Some(StreamWake {
         stream: port.stream_identity(),
@@ -135,12 +137,11 @@ fn capture_wake_uses_ready_bytes_without_rounding_to_frames() {
         state: backend::StreamWakeState::Active,
     });
     assert_eq!(wake_queue_fill(&port), Some(1027));
-    unsafe { libc::close(w) };
 }
 
 #[test]
 fn bounded_read_uses_biased_u8_silence() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 16, 32);
     port.config = Some(PortConfig {
         format: libspa::param::audio::AudioFormat::U8,
@@ -153,7 +154,6 @@ fn bounded_read_uses_biased_u8_silence() {
     let mut buf = [0u8; 16];
     assert_eq!(bounded_read(&mut port, 0, &mut buf, 8), 16);
     assert_eq!(buf, [0x80; 16]);
-    unsafe { libc::close(w) };
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn bounded_read_uses_companded_silence() {
         (libspa::sys::SPA_AUDIO_FORMAT_ULAW, 0xff),
         (libspa::sys::SPA_AUDIO_FORMAT_ALAW, 0x55),
     ] {
-        let (r, w) = pipe_pair(false, false);
+        let (r, _w) = pipe_pair(false, false);
         let mut port = test_port(r, 16, 32);
         port.config = Some(PortConfig {
             format: libspa::param::audio::AudioFormat(format),
@@ -175,7 +175,6 @@ fn bounded_read_uses_companded_silence() {
         let mut buf = [0u8; 16];
         assert_eq!(bounded_read(&mut port, 0, &mut buf, 8), 16);
         assert_eq!(buf, [silence; 16]);
-        unsafe { libc::close(w) };
     }
 }
 
@@ -183,7 +182,7 @@ fn bounded_read_uses_companded_silence() {
 // fill geometry without touching the device
 #[test]
 fn retune_recommits_in_place() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 1024, 0);
     port.config = Some(PortConfig {
         format: libspa::param::audio::AudioFormat::S16LE,
@@ -206,12 +205,11 @@ fn retune_recommits_in_place() {
     assert_eq!(port.ext.target_fill, 2048 + 512); // period + half an arrival
     assert_eq!(port.ext.read_peak, 4096);
     assert!(port.ext.primed);
-    unsafe { libc::close(w) };
 }
 
 #[test]
 fn zero_period_is_never_committed() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 1024, 2048);
     port.ext.ring_size = 8192;
     port.ext.target_fill = 3072;
@@ -225,7 +223,6 @@ fn zero_period_is_never_committed() {
     assert_eq!(port.ext.ring_size, 8192);
     assert_eq!(port.ext.target_fill, 3072);
     assert_eq!(port.ext.read_peak, 2048);
-    unsafe { libc::close(w) };
 }
 
 // A ring the new period outgrew wants a stream suspend; the pipe-backed
@@ -249,7 +246,10 @@ fn retune_requests_rebuild_when_the_suspend_is_refused() {
     // A read transitions the device to running, so suspend reaches the
     // failing native operation instead of short-circuiting from setup.
     let s = pattern(8, 5);
-    assert_eq!(unsafe { libc::write(w, s.as_ptr().cast(), 8) }, 8);
+    assert_eq!(
+        unsafe { libc::write(w.as_raw_fd(), s.as_ptr().cast(), 8) },
+        8
+    );
     let mut buf = [0u8; 8];
     assert_eq!(port.dsp.read(&mut buf).bytes, 8);
     let log = Log::test_null();
@@ -261,12 +261,11 @@ fn retune_requests_rebuild_when_the_suspend_is_refused() {
     // armed for an immediate retry if the rebuild can't be queued (the
     // sink's refused-suspend arm keeps the counter the same way)
     assert!(port.ext.retune_pending);
-    unsafe { libc::close(w) };
 }
 
 #[test]
 fn retune_reprime_discards_capture_backlog_and_resets_the_epoch() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 1024, 0);
     port.dsp = FakeStream::new("fake://capture-reprime");
     port.config = Some(PortConfig {
@@ -344,14 +343,13 @@ fn retune_reprime_discards_capture_backlog_and_resets_the_epoch() {
         "the suspend-based re-prime discarded the old capture backlog"
     );
     assert!(cycle.iter().all(|&byte| byte == 0));
-    unsafe { libc::close(w) };
 }
 
 // The node honors a backend which delays recovery across observations and
 // clears that streak when an observation-free cycle intervenes.
 #[test]
 fn overrun_recovery_waits_for_the_backend_verdict() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 1024, 0);
     port.ext.primed = true;
     port.ext.ring_size = 8192;
@@ -382,12 +380,11 @@ fn overrun_recovery_waits_for_the_backend_verdict() {
         port.pending_xrun.take().map(|report| report.trigger_us),
         Some(0)
     );
-    unsafe { libc::close(w) };
 }
 
 #[test]
 fn overrun_epoch_reset_preserves_a_fatal_rebuild_latch() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 1024, 0);
     port.ext.primed = true;
     port.ext.ring_size = 8192;
@@ -417,7 +414,6 @@ fn overrun_epoch_reset_preserves_a_fatal_rebuild_latch() {
 
     assert!(port.rebuild_required);
     assert!(port.stream_wake.is_none());
-    unsafe { libc::close(w) };
 }
 
 // the follower servo: in-band errors feed the DLL, a level error past
@@ -425,7 +421,7 @@ fn overrun_epoch_reset_preserves_a_fatal_rebuild_latch() {
 // instead of winding the integrator
 #[test]
 fn follower_servo_locks_in_band_and_relocks_on_snap() {
-    let (r, w) = pipe_pair(false, false);
+    let (r, _w) = pipe_pair(false, false);
     let mut port = test_port(r, 1024, 0);
     port.ext.target_fill = 2560;
 
@@ -461,5 +457,4 @@ fn follower_servo_locks_in_band_and_relocks_on_snap() {
     let corr = follower_servo(&mut port, 2560 - 512, 2, 8);
     assert!((0.9..=1.1).contains(&corr)); // in-band: the DLL absorbs it
     assert!(corr != 1.0, "the DLL never engaged");
-    unsafe { libc::close(w) };
 }

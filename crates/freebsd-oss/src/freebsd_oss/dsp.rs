@@ -634,12 +634,11 @@ impl Drop for Dsp {
 // DspWriter::test_on_fd; the first read transitions it from setup to running.
 #[cfg(test)]
 impl Dsp {
-    pub(crate) fn test_on_fd(fd: c_int, stride: u32) -> Self {
+    pub(crate) fn test_on_fd(fd: std::os::fd::OwnedFd, stride: u32) -> Self {
         Self {
             path: c"test-fd".to_owned(),
             delivery_quantum: DeliveryQuantum::unavailable(),
-            // The test constructor takes ownership of this pipe endpoint.
-            fd: Some(unsafe { OssFd::from_raw(fd) }),
+            fd: Some(fd.into()),
             state: DspState::Setup,
             needs_trigger: false,
             hw_caps: 0,
@@ -1525,12 +1524,11 @@ impl DspWriter {
 // The first write transitions it to Running.
 #[cfg(test)]
 impl DspWriter {
-    pub(crate) fn test_on_fd(fd: c_int, stride: u32) -> Self {
+    pub(crate) fn test_on_fd(fd: std::os::fd::OwnedFd, stride: u32) -> Self {
         Self {
             path: "test-fd".to_string(),
             delivery_quantum: DeliveryQuantum::unavailable(),
-            // The test constructor takes ownership of the descriptor.
-            fd: Some(unsafe { OssFd::from_raw(fd) }),
+            fd: Some(fd.into()),
             state: DspState::Setup,
             needs_trigger: false,
             pause_shadowed: false,
@@ -1587,7 +1585,7 @@ mod wake_policy_tests {
 
 #[cfg(test)]
 mod playback_tests {
-    use std::os::fd::{AsRawFd, IntoRawFd};
+    use std::os::fd::{AsRawFd, BorrowedFd};
     use std::os::unix::net::UnixStream;
 
     use crate::backend::{
@@ -1624,7 +1622,7 @@ mod playback_tests {
     fn oss_playback_retune_requires_two_matching_cycles() {
         use crate::backend::{PlaybackBufferRequest, PlaybackRetune};
 
-        let (read_fd, write_fd) = pipe_pair(true, true);
+        let (_read_fd, write_fd) = pipe_pair(true, true);
         let mut dsp = super::DspWriter::test_on_fd(write_fd, 8);
         dsp.write_silence(0);
         dsp.buffer = super::PlaybackBufferState {
@@ -1654,7 +1652,6 @@ mod playback_tests {
         ));
         assert_eq!(dsp.buffer.period_bytes, 4_096);
         assert_eq!(dsp.buffer.mismatch_cycles, 0);
-        unsafe { libc::close(read_fd) };
     }
 
     #[test]
@@ -1686,10 +1683,9 @@ mod playback_tests {
         let (r, w) = pipe_pair(true, true);
         let mut dsp = super::DspWriter::test_on_fd(w, 8);
         dsp.write_silence(2047); // odelay through a vchan can produce counts like this
-        let got = drain(r);
+        let got = drain(&r);
         assert_eq!(got.len(), 2040);
         assert!(got.iter().all(|&b| b == 0));
-        unsafe { libc::close(r) };
     }
 
     #[test]
@@ -1705,19 +1701,18 @@ mod playback_tests {
         ));
         assert_eq!(dsp.stride, 2);
         dsp.write_silence(8);
-        assert_eq!(drain(r), vec![0x80; 8]);
+        assert_eq!(drain(&r), vec![0x80; 8]);
 
         // A synthetic fill after a short prior write repairs the open frame
         // with biased silence; 0x00 here would be a full-scale U8 sample.
         dsp.frame_off = 1;
         dsp.write_silence(0);
-        assert_eq!(drain(r), vec![0x80]);
+        assert_eq!(drain(&r), vec![0x80]);
         assert_eq!(dsp.frame_off, 0);
 
         let data = [0x91, 0x92];
         assert_eq!(dsp.write(&data).bytes, data.len());
-        assert_eq!(drain(r), data);
-        unsafe { libc::close(r) };
+        assert_eq!(drain(&r), data);
     }
 
     #[test]
@@ -1735,8 +1730,7 @@ mod playback_tests {
             assert_eq!(dsp.stride, 2);
             let count = super::SILENCE_CHUNK_BYTES as u32 * 2;
             dsp.write_silence(count);
-            assert_eq!(drain(r), vec![expected; count as usize]);
-            unsafe { libc::close(r) };
+            assert_eq!(drain(&r), vec![expected; count as usize]);
         }
     }
 
@@ -1804,7 +1798,7 @@ mod playback_tests {
             }
             dsp.write_silence(stride * 2);
             assert_eq!(
-                drain(r),
+                drain(&r),
                 expected
                     .iter()
                     .copied()
@@ -1812,7 +1806,6 @@ mod playback_tests {
                     .take((stride * 2) as usize)
                     .collect::<Vec<_>>()
             );
-            unsafe { libc::close(r) };
         }
 
         // The bulk cache is not divisible by a three-byte sample or six-byte
@@ -1820,9 +1813,8 @@ mod playback_tests {
         // capacity cannot stop the fill before it crosses the cache boundary.
         let file = unsafe { libc::tmpfile() };
         assert!(!file.is_null());
-        let fd = unsafe { libc::dup(libc::fileno(file)) };
-        assert_ne!(fd, -1);
-        let mut dsp = super::DspWriter::test_on_fd(fd, 6);
+        let fd = unsafe { BorrowedFd::borrow_raw(libc::fileno(file)) };
+        let mut dsp = super::DspWriter::test_on_fd(fd.try_clone_to_owned().unwrap(), 6);
         dsp.set_silence_pattern(silence_pattern(libspa::sys::SPA_AUDIO_FORMAT_U24_LE, 6));
         let count = super::BULK_SILENCE_BYTES as u32 + 4;
         assert_eq!(
@@ -1830,8 +1822,8 @@ mod playback_tests {
             131_070
         );
         dsp.write_silence(count);
-        assert_eq!(unsafe { libc::lseek(fd, 0, libc::SEEK_SET) }, 0);
-        let silence = drain(fd);
+        assert_eq!(unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) }, 0);
+        let silence = drain(&fd);
         assert_eq!(silence.len(), count as usize);
         assert!(
             silence
@@ -1847,13 +1839,12 @@ mod playback_tests {
         dsp.set_silence_pattern(silence_pattern(libspa::sys::SPA_AUDIO_FORMAT_U16_LE, 4));
         assert_eq!(dsp.write(&[0x42]).bytes, 1);
         assert!(!dsp.end_buffer_sequence());
-        assert_eq!(drain(r), [0x42, 0x80, 0x00, 0x80]);
-        unsafe { libc::close(r) };
+        assert_eq!(drain(&r), [0x42, 0x80, 0x00, 0x80]);
     }
 
     #[test]
     fn multibyte_unsigned_queue_reprimes_before_kernel_byte_fill() {
-        let (r, w) = pipe_pair(true, true);
+        let (_r, w) = pipe_pair(true, true);
         let mut dsp = super::DspWriter::test_on_fd(w, 4);
         dsp.set_silence_pattern(silence_pattern(libspa::sys::SPA_AUDIO_FORMAT_U16_LE, 4));
 
@@ -1862,12 +1853,11 @@ mod playback_tests {
             crate::backend::PauseOutcome::Reprime
         );
         assert!(!dsp.pause_shadowed);
-        unsafe { libc::close(r) };
     }
 
     #[test]
     fn empty_or_failed_shadow_pause_does_not_leave_a_stale_resume() {
-        let (r, w) = pipe_pair(true, true);
+        let (_r, w) = pipe_pair(true, true);
         let mut dsp = super::DspWriter::test_on_fd(w, 8);
         dsp.write_silence(0); // transition the test writer to Running
 
@@ -1883,7 +1873,6 @@ mod playback_tests {
         assert!(dsp.resume().is_err());
         assert!(!dsp.pause_shadowed);
         assert!(dsp.resume().is_ok());
-        unsafe { libc::close(r) };
     }
 
     // FreeBSD can grow a full pipe between the first write and the frame-tail
@@ -1892,12 +1881,12 @@ mod playback_tests {
         let (reader, writer) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
         writer.set_nonblocking(true).unwrap();
-        let capacity = fill_pipe(writer.as_raw_fd());
+        let capacity = fill_pipe(&writer);
         assert!(capacity >= 4096);
-        free_space(reader.as_raw_fd(), 2046);
+        free_space(&reader, 2046);
         (
             reader,
-            super::DspWriter::test_on_fd(writer.into_raw_fd(), 8),
+            super::DspWriter::test_on_fd(writer.into(), 8),
             capacity,
         )
     }
@@ -1908,7 +1897,6 @@ mod playback_tests {
     #[test]
     fn short_write_keeps_stream_frame_aligned() {
         let (reader, mut dsp, total_fill) = writer_with_mid_frame_space();
-        let r = reader.as_raw_fd();
 
         // 2046 = 255 frames + 6 bytes: the kernel takes all of it, the 2-byte
         // frame tail can't fit, and the split is recorded rather than dropped
@@ -1917,7 +1905,7 @@ mod playback_tests {
         assert_eq!(ret.bytes, 2046);
         assert_eq!(dsp.frame_off, 6);
 
-        let queued = drain(r); // remaining filler, then the accepted head
+        let queued = drain(&reader); // remaining filler, then the accepted head
         assert_eq!(queued.len(), total_fill); // the 2046-byte hole was exactly refilled
         assert_eq!(&queued[queued.len() - 2046..], &a[..2046]);
 
@@ -1927,25 +1915,24 @@ mod playback_tests {
         let ret = dsp.write(&a[2046..]);
         assert_eq!(ret.bytes, 2050);
         assert_eq!(dsp.frame_off, 0);
-        assert_eq!(drain(r), &a[2046..]);
+        assert_eq!(drain(&reader), &a[2046..]);
 
         // The next graph buffer then starts on its natural frame boundary.
         let b = pattern(4096, 2);
         let ret = dsp.write(&b);
         assert_eq!(ret.bytes, 4096);
         assert_eq!(dsp.frame_off, 0);
-        assert_eq!(drain(r), b);
+        assert_eq!(drain(&reader), b);
     }
 
     #[test]
     fn ending_a_buffer_sequence_does_not_stitch_it_to_the_next_one() {
         let (reader, mut dsp, total_fill) = writer_with_mid_frame_space();
-        let r = reader.as_raw_fd();
 
         let old = pattern(4096, 1);
         assert_eq!(dsp.write(&old).bytes, 2046);
         assert_eq!(dsp.frame_off, 6);
-        assert_eq!(drain(r).len(), total_fill);
+        assert_eq!(drain(&reader).len(), total_fill);
 
         // A buffer-pool replacement abandons old[2046..]. Close that frame
         // with silence before bytes from the new pool reach the device.
@@ -1954,7 +1941,7 @@ mod playback_tests {
 
         let new = pattern(4096, 2);
         assert_eq!(dsp.write(&new).bytes, new.len());
-        let queued = drain(r);
+        let queued = drain(&reader);
         assert_eq!(&queued[..2], &[0, 0]);
         assert_eq!(&queued[2..], new);
     }
@@ -1972,6 +1959,7 @@ impl Drop for DspWriter {
 mod capture_tests {
     use super::{Dsp, DspWriter, PCM_CAP_VIRTUAL};
     use crate::backend::test_transport::{pattern, pipe_pair};
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn virtual_channel_detection_tests_the_capability_bit() {
@@ -1988,7 +1976,7 @@ mod capture_tests {
 
     #[test]
     fn oss_overrun_recovery_requires_three_pinned_cycles() {
-        let (read_fd, write_fd) = pipe_pair(false, false);
+        let (read_fd, _write_fd) = pipe_pair(false, false);
         let mut dsp = super::Dsp::test_on_fd(read_fd, 8);
         dsp.buffer = super::CaptureBufferState {
             period_bytes: 1_024,
@@ -2007,7 +1995,6 @@ mod capture_tests {
         assert_eq!(dsp.recover_overrun(4, Some(8_000), &log), None);
         assert_eq!(dsp.recover_overrun(4, Some(8_000), &log), Some(true));
         assert_eq!(dsp.buffer.pinned_cycles, 0);
-        unsafe { libc::close(write_fd) };
     }
 
     // capture mirror image: a read that lands mid-frame must hide the torn
@@ -2018,7 +2005,10 @@ mod capture_tests {
         let (r, w) = pipe_pair(true, false);
         let mut dsp = super::Dsp::test_on_fd(r, 8);
         let s = pattern(2056, 3);
-        assert_eq!(unsafe { libc::write(w, s.as_ptr().cast(), 2046) }, 2046);
+        assert_eq!(
+            unsafe { libc::write(w.as_raw_fd(), s.as_ptr().cast(), 2046) },
+            2046
+        );
 
         // 2046 available < 4096 requested: the pipe returns it all, mid-frame
         let mut buf = vec![0u8; 4096];
@@ -2030,13 +2020,12 @@ mod capture_tests {
         // the stream continues; the torn frame's tail is skipped and the next
         // buffer starts exactly on the following frame boundary
         assert_eq!(
-            unsafe { libc::write(w, s.as_ptr().add(2046).cast(), 10) },
+            unsafe { libc::write(w.as_raw_fd(), s.as_ptr().add(2046).cast(), 10) },
             10
         );
         let n = dsp.read(&mut buf[..8]);
         assert_eq!(n.bytes, 8);
         assert_eq!(&buf[..8], &s[2048..2056]);
         assert_eq!(dsp.skip, 0);
-        unsafe { libc::close(w) };
     }
 }

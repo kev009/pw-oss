@@ -877,10 +877,9 @@ mod tests {
 
     #[test]
     fn failed_recording_source_write_does_not_report_a_refresh() {
-        let (read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
+        let (_read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
         let mixer = Mixer {
-            // SAFETY: pipe_pair transfers the open descriptor to this owner.
-            fd: unsafe { OssFd::from_raw(write_fd) },
+            fd: write_fd.into(),
             devmask: 1,
             recmask: 1,
         };
@@ -917,7 +916,6 @@ mod tests {
         assert!(!change.mute);
         assert!(!routes[0].active);
         // SAFETY: ownership of the read end stayed with this test.
-        unsafe { libc::close(read_fd) };
     }
 
     #[test]
@@ -1008,10 +1006,9 @@ mod tests {
 
     #[test]
     fn failed_hardware_volume_and_mute_writes_are_logged_without_fake_state() {
-        let (read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
+        let (_read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
         let mixer = Mixer {
-            // SAFETY: pipe_pair transfers the open descriptor to this owner.
-            fd: unsafe { OssFd::from_raw(write_fd) },
+            fd: write_fd.into(),
             devmask: 1,
             recmask: 0,
         };
@@ -1054,15 +1051,13 @@ mod tests {
             ))
         );
         // SAFETY: ownership of the read end stayed with this test.
-        unsafe { libc::close(read_fd) };
     }
 
     #[test]
     fn soft_mute_is_independent_of_a_hardware_volume_control() {
-        let (read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
+        let (_read_fd, write_fd) = crate::backend::test_transport::pipe_pair(false, false);
         let mixer = Mixer {
-            // SAFETY: pipe_pair transfers the open descriptor to this owner.
-            fd: unsafe { OssFd::from_raw(write_fd) },
+            fd: write_fd.into(),
             devmask: 1,
             recmask: 0,
         };
@@ -1093,7 +1088,6 @@ mod tests {
         assert!(change.mute);
         assert!(!change.volume);
         // SAFETY: ownership of the read end stayed with this test.
-        unsafe { libc::close(read_fd) };
     }
 
     #[test]
